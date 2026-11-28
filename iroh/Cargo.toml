@@ -39,9 +39,9 @@ strip = "debuginfo"
 
 # Each patched crate comes from a fork at an exact commit; PROVENANCE.md says what each patch changes.
 [patch.crates-io]
-iroh = { git = "https://github.com/wuhu-labs/iroh", rev = "88f27227ac06f47465e620e0acc20b424d02e75b" }
-iroh-base = { git = "https://github.com/wuhu-labs/iroh", rev = "88f27227ac06f47465e620e0acc20b424d02e75b" }
-iroh-relay = { git = "https://github.com/wuhu-labs/iroh", rev = "88f27227ac06f47465e620e0acc20b424d02e75b" }
+iroh = { git = "https://github.com/wuhu-labs/iroh", rev = "8b309fc8eb6d09352a7c46843a7e2ff37c8107a3" }
+iroh-base = { git = "https://github.com/wuhu-labs/iroh", rev = "8b309fc8eb6d09352a7c46843a7e2ff37c8107a3" }
+iroh-relay = { git = "https://github.com/wuhu-labs/iroh", rev = "8b309fc8eb6d09352a7c46843a7e2ff37c8107a3" }
 noq = { git = "https://github.com/wuhu-labs/noq", rev = "541fd04653043f307175a4ef2d109853788a1316" }
 noq-proto = { git = "https://github.com/wuhu-labs/noq", rev = "541fd04653043f307175a4ef2d109853788a1316" }
 noq-udp = { git = "https://github.com/wuhu-labs/noq", rev = "541fd04653043f307175a4ef2d109853788a1316" }
