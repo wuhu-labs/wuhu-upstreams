@@ -751,7 +751,7 @@ pub unsafe fn run_net_report(endpoint: *const c_void, relay: &str) {
         let before = full();
         endpoint.remove_relay(&absent).await;
         // Once that full report started, a report running at the call has published or
-        // stopped: what this watcher sees next comes from a full report started after the call.
+        // stopped: what this watcher sees next comes from a report started after the call.
         while full() < before + 1 {
             assert!(tokio::time::Instant::now() < deadline, "no full net report");
             tokio::time::sleep(std::time::Duration::from_millis(5)).await;
@@ -764,9 +764,10 @@ pub unsafe fn run_net_report(endpoint: *const c_void, relay: &str) {
                 .await
                 .unwrap_or_else(|_| panic!("no full net report with a probe of {relay} published"))
                 .expect("the endpoint is open");
-            if report
-                .is_some_and(|report| report.relay_latency.iter().any(|(_, url, _)| *url == relay))
-            {
+            // A minor report may run between the full ones: only a full one counts.
+            if report.is_some_and(|report| {
+                report.full && report.relay_latency.iter().any(|(_, url, _)| *url == relay)
+            }) {
                 return;
             }
         }
