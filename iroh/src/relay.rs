@@ -249,6 +249,12 @@ pub unsafe extern "C" fn wi_relay_traffic(
     })
 }
 
+#[cfg(feature = "test-hooks")]
+pub unsafe fn pongs_sent(relay: *const c_void) -> u64 {
+    let relay = unsafe { &*(relay as *const wi_relay) };
+    relay.metrics.sent_pong.get()
+}
+
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn wi_relay_disconnect(
     relay: *const wi_relay,
