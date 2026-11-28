@@ -22,3 +22,8 @@ pub use endpoint::run_net_report;
 /// has sent its clients. A client's relay connection is established at its first pong.
 #[cfg(feature = "test-hooks")]
 pub use relay::pongs_sent;
+
+/// For the crate's own tests (the `test-hooks` feature): the next `wi_hub_disconnect` of `hub`
+/// (a `wi_hub`) runs `hook` once, after it has chosen the sessions it ends and before it returns.
+#[cfg(feature = "test-hooks")]
+pub use hub::while_disconnecting;

@@ -115,6 +115,8 @@ struct Hub {
     registry: Arc<Mutex<Registry>>,
     shutdown: CancellationToken,
     finished: RunOnce<()>,
+    #[cfg(feature = "test-hooks")]
+    while_disconnecting: Mutex<Option<Box<dyn FnOnce() + Send>>>,
 }
 
 impl Hub {
@@ -304,6 +306,8 @@ pub unsafe extern "C" fn wi_hub_new(access: wi_relay_access) -> *mut wi_hub {
             registry: Default::default(),
             shutdown: CancellationToken::new(),
             finished: RunOnce::new(),
+            #[cfg(feature = "test-hooks")]
+            while_disconnecting: Mutex::new(None),
         }))))
     })
 }
@@ -480,6 +484,10 @@ pub unsafe extern "C" fn wi_hub_disconnect(hub: *const wi_hub, public_key: *cons
                 session.mark(Ending::Disconnected);
             }
         }
+        #[cfg(feature = "test-hooks")]
+        if let Some(hook) = lock(&hub.0.while_disconnecting).take() {
+            hook();
+        }
         hub.0.clients.disconnect(key, None)
     })
 }
@@ -504,4 +512,10 @@ pub unsafe extern "C" fn wi_hub_free(hub: *mut wi_hub) {
         let hub = unsafe { Box::from_raw(hub) };
         drop(hub.0.finished.run((), || hub.0.clone().shut_down()));
     })
+}
+
+#[cfg(feature = "test-hooks")]
+pub unsafe fn while_disconnecting(hub: *const c_void, hook: Box<dyn FnOnce() + Send>) {
+    let hub = unsafe { &*(hub as *const wi_hub) };
+    *lock(&hub.0.while_disconnecting) = Some(hook);
 }

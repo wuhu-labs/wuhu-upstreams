@@ -547,6 +547,75 @@ fn disconnect_ends_a_live_session_disconnected_and_the_endpoint_redials() {
 }
 
 #[test]
+fn a_reconnect_admitted_while_disconnect_runs_never_ends_failed() {
+    let bridge = Bridge::new();
+    let _first = bridge.client(73);
+    let first = bridge.session(0);
+    let reconnect: Arc<Mutex<Option<Client>>> = Default::default();
+    let address = &bridge as *const Bridge as usize;
+    let hook = {
+        let reconnect = reconnect.clone();
+        move || {
+            // The test thread is inside wi_hub_disconnect, so the bridge outlives this.
+            let bridge = unsafe { &*(address as *const Bridge) };
+            let mut client = bridge.client(73);
+            round_trip(bridge, &mut client);
+            *reconnect.lock().unwrap() = Some(client);
+        }
+    };
+    unsafe { wuhu_iroh::while_disconnecting(bridge.hub(), Box::new(hook)) };
+    assert!(unsafe { wi_hub_disconnect(bridge.hub(), key_of(73).as_ptr()) });
+    assert!(
+        eventually(Duration::from_secs(5), || first.ending().is_some()),
+        "the first session ended"
+    );
+    assert_eq!(
+        first.ending().unwrap().0,
+        DISCONNECTED,
+        "{:?}",
+        first.ending()
+    );
+    let mut client = reconnect
+        .lock()
+        .unwrap()
+        .take()
+        .expect("the hook reconnected");
+    let second = bridge.session(1);
+    let served = bridge.runtime.block_on(async {
+        client
+            .send(ClientToRelayMsg::Ping(*b"after-dc"))
+            .await
+            .is_ok()
+            && loop {
+                match tokio::time::timeout(Duration::from_secs(2), client.next()).await {
+                    Ok(Some(Ok(RelayToClientMsg::Pong(data)))) if &data == b"after-dc" => {
+                        break true;
+                    }
+                    Ok(Some(Ok(_))) => continue,
+                    _ => break false,
+                }
+            }
+    });
+    assert!(
+        served,
+        "the reconnect, never marked disconnected, is still served: {:?}",
+        second.ending()
+    );
+    assert_eq!(second.ending(), None);
+    drop(client);
+    assert!(
+        eventually(Duration::from_secs(5), || second.ending().is_some()),
+        "the reconnect's session ended"
+    );
+    assert_eq!(
+        second.ending().unwrap().0,
+        CLIENT_CLOSED,
+        "{:?}",
+        second.ending()
+    );
+}
+
+#[test]
 fn shutdown_ends_every_session_admitted_or_in_admission_and_every_later_one() {
     let bridge = Bridge::new();
     let _admitted = bridge.client(67);
