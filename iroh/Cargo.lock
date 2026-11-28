@@ -4092,13 +4092,19 @@ dependencies = [
 name = "wuhu_iroh"
 version = "0.1.0"
 dependencies = [
+ "bytes",
+ "data-encoding",
  "futures-util",
+ "http",
  "iroh",
  "iroh-relay",
  "libc",
  "rcgen",
  "rustls",
+ "sha1_smol",
  "tokio",
+ "tokio-util",
+ "tokio-websockets",
  "tracing",
  "tracing-subscriber",
  "wuhu_iroh",

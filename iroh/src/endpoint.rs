@@ -7,7 +7,7 @@ use std::{
     sync::{Arc, Mutex, Weak},
 };
 
-use crate::op::{Outcome, RunOnce, guard, handle, key, runtime, spawn, text, wi_callback};
+use crate::op::{Outcome, RunOnce, guard, handle, key, spawn, text, wi_callback};
 use crate::stream::{RecvHandle, SendHandle};
 use crate::watch::wi_watch;
 use futures_util::StreamExt;
@@ -741,7 +741,7 @@ pub unsafe fn run_net_report(endpoint: *const c_void, relay: &str) {
         .endpoint
         .clone();
     let relay: RelayUrl = relay.parse().expect("a relay URL");
-    let runtime = runtime().expect("a runtime");
+    let runtime = crate::op::runtime().expect("a runtime");
     runtime.block_on(async move {
         // Removing a relay the map doesn't hold changes no entry and no token, and asks for a
         // full report as every map change does.

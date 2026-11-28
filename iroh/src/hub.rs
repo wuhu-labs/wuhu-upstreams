@@ -1,0 +1,507 @@
+//! An iroh relay without a listener: the caller terminates each client's WebSocket and hands its
+//! binary frames in and out of a session.
+
+use std::{
+    collections::HashMap,
+    ffi::{c_char, c_void},
+    future::Future,
+    pin::Pin,
+    ptr,
+    sync::{
+        Arc, Mutex, MutexGuard,
+        atomic::{AtomicBool, Ordering},
+    },
+    task::{Context, Poll},
+};
+
+use bytes::Bytes;
+use futures_util::{Sink, Stream};
+use http::{HeaderValue, header::AUTHORIZATION};
+use iroh::PublicKey;
+use iroh_relay::{
+    ExportKeyingMaterial, KeyCache,
+    defaults::DEFAULT_KEY_CACHE_CAPACITY,
+    http::{CLIENT_AUTH_HEADER, ProtocolVersion},
+    protos::{handshake, streams::StreamError},
+    server::{
+        Access, ClientRequest, DynAccessControl, Metrics, OnDisconnectGuard, client::Config,
+        clients::Clients, streams::RelayedStream,
+    },
+};
+use tokio::sync::{mpsc, watch};
+use tokio_util::sync::{CancellationToken, PollSender, WaitForCancellationFutureOwned};
+
+use crate::{
+    op::{Outcome, RunOnce, guard, key, runtime, spawn, text, wi_callback},
+    relay::{CallerAccess, wi_relay_access},
+};
+
+const WRITE_TIMEOUT: &str = "the client took no frame for 2 s while the relay had one to send";
+const ENDED: &str =
+    "the relay ended the session: a frame it could not read, or no answer to its ping";
+
+#[derive(Clone, Debug)]
+enum Ending {
+    ClientClosed,
+    Refused,
+    Disconnected,
+    Shutdown,
+    Failed(String),
+}
+
+impl Ending {
+    fn outcome(&self) -> Outcome {
+        let (code, text) = match self {
+            Ending::ClientClosed => (0, "the client closed the session"),
+            Ending::Refused => (1, "admission refused the client"),
+            Ending::Disconnected => (2, "the hub disconnected the client"),
+            Ending::Shutdown => (3, "the hub shut down"),
+            Ending::Failed(why) => return Outcome::ClosedWith(4, why.clone()),
+        };
+        Outcome::ClosedWith(code, text.into())
+    }
+
+    fn message(&self) -> String {
+        match self.outcome() {
+            Outcome::ClosedWith(_, text) => text,
+            _ => unreachable!(),
+        }
+    }
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+struct Session {
+    /// Why the session ends, once something decided it: the first reason wins.
+    reason: Mutex<Option<Ending>>,
+    /// Published once, when the session has ended.
+    ended: watch::Sender<Option<Ending>>,
+    closed: CancellationToken,
+    stalled: AtomicBool,
+    inbound: mpsc::Sender<Bytes>,
+    outbound: tokio::sync::Mutex<mpsc::Receiver<Bytes>>,
+}
+
+impl Session {
+    fn mark(&self, ending: Ending) {
+        lock(&self.reason).get_or_insert(ending);
+    }
+
+    async fn ending(&self) -> Ending {
+        let mut ended = self.ended.subscribe();
+        let ending = ended
+            .wait_for(Option::is_some)
+            .await
+            .expect("the session holds its sender");
+        ending.clone().expect("waited for an ending")
+    }
+}
+
+#[derive(Default)]
+struct Registry {
+    shut: bool,
+    next: u64,
+    /// Every session not ended yet, with its client's key once admitted.
+    sessions: HashMap<u64, (Option<PublicKey>, Arc<Session>)>,
+}
+
+struct Hub {
+    access: Arc<dyn DynAccessControl>,
+    clients: Clients,
+    key_cache: KeyCache,
+    metrics: Arc<Metrics>,
+    registry: Arc<Mutex<Registry>>,
+    shutdown: CancellationToken,
+    finished: RunOnce<()>,
+}
+
+impl Hub {
+    async fn shut_down(self: Arc<Self>) {
+        let sessions: Vec<Arc<Session>> = {
+            let mut registry = lock(&self.registry);
+            registry.shut = true;
+            registry
+                .sessions
+                .values()
+                .map(|(_, session)| {
+                    session.mark(Ending::Shutdown);
+                    session.clone()
+                })
+                .collect()
+        };
+        self.shutdown.cancel();
+        self.clients.shutdown().await;
+        for session in sessions {
+            session.ending().await;
+        }
+    }
+}
+
+/// One session's side of the relay connection: the frames the caller pushes come out of its
+/// stream, and what the relay writes waits in a one-frame slot until the caller pulls it.
+struct HubIo {
+    id: u64,
+    session: Arc<Session>,
+    registry: Arc<Mutex<Registry>>,
+    inbound: mpsc::Receiver<Bytes>,
+    outbound: PollSender<Bytes>,
+    read_closed: Pin<Box<WaitForCancellationFutureOwned>>,
+    write_closed: Pin<Box<WaitForCancellationFutureOwned>>,
+    finished: bool,
+}
+
+impl Drop for HubIo {
+    fn drop(&mut self) {
+        lock(&self.registry).sessions.remove(&self.id);
+        let ending = lock(&self.session.reason).clone().unwrap_or_else(|| {
+            Ending::Failed(if self.session.stalled.load(Ordering::Relaxed) {
+                WRITE_TIMEOUT.into()
+            } else {
+                ENDED.into()
+            })
+        });
+        self.session.ended.send_replace(Some(ending));
+    }
+}
+
+impl Stream for HubIo {
+    type Item = Result<Bytes, StreamError>;
+
+    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        if self.finished || self.read_closed.as_mut().poll(cx).is_ready() {
+            self.finished = true;
+            self.session.mark(Ending::ClientClosed);
+            return Poll::Ready(None);
+        }
+        self.inbound.poll_recv(cx).map(|frame| frame.map(Ok))
+    }
+}
+
+impl Sink<Bytes> for HubIo {
+    type Error = StreamError;
+
+    fn poll_ready(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+        if self.write_closed.as_mut().poll(cx).is_ready() {
+            return Poll::Ready(Err(Ending::ClientClosed.message().into()));
+        }
+        match self.outbound.poll_reserve(cx) {
+            Poll::Ready(result) => {
+                self.session.stalled.store(false, Ordering::Relaxed);
+                Poll::Ready(result.map_err(|_| Ending::ClientClosed.message().into()))
+            }
+            Poll::Pending => {
+                self.session.stalled.store(true, Ordering::Relaxed);
+                Poll::Pending
+            }
+        }
+    }
+
+    fn start_send(mut self: Pin<&mut Self>, frame: Bytes) -> Result<(), Self::Error> {
+        self.outbound
+            .send_item(frame)
+            .map_err(|_| Ending::ClientClosed.message().into())
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+        Poll::Ready(Ok(()))
+    }
+
+    fn poll_close(mut self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+        self.outbound.close();
+        Poll::Ready(Ok(()))
+    }
+}
+
+/// The hub sees no TLS session, so a client's keying-material proof never verifies and the
+/// handshake falls back to its challenge.
+impl ExportKeyingMaterial for HubIo {
+    fn export_keying_material<T: AsMut<[u8]>>(
+        &self,
+        _: T,
+        _: &[u8],
+        _: Option<&[u8]>,
+    ) -> Option<T> {
+        None
+    }
+}
+
+async fn admit(
+    hub: &Hub,
+    io: &mut HubIo,
+    version: ProtocolVersion,
+    client_auth: Option<HeaderValue>,
+    request: http::request::Parts,
+) -> Result<OnDisconnectGuard, Ending> {
+    let authentication = handshake::serverside(io, client_auth)
+        .await
+        .map_err(|e| Ending::Failed(format!("relay handshake: {e:#}")))?;
+    let request = ClientRequest::new(authentication.client_key, version, request);
+    match hub.access.on_connect(&request).await {
+        Access::Allow => {
+            let guard = OnDisconnectGuard::for_access_control(hub.access.clone(), &request);
+            authentication
+                .authorize_if(Access::Allow, io)
+                .await
+                .map_err(|e| Ending::Failed(format!("relay handshake: {e:#}")))?;
+            Ok(guard)
+        }
+        denied => {
+            let _ = authentication.authorize_if(denied, io).await;
+            Err(Ending::Refused)
+        }
+    }
+}
+
+async fn serve(
+    hub: Arc<Hub>,
+    mut io: HubIo,
+    version: ProtocolVersion,
+    client_auth: Option<HeaderValue>,
+    request: http::request::Parts,
+) {
+    let closed = io.session.closed.clone();
+    let shutdown = hub.shutdown.clone();
+    let admitted = tokio::select! {
+        admitted = admit(&hub, &mut io, version, client_auth, request) => admitted,
+        () = closed.cancelled() => Err(Ending::ClientClosed),
+        () = shutdown.cancelled() => Err(Ending::Shutdown),
+    };
+    let guard = match admitted {
+        Ok(guard) => guard,
+        Err(ending) => return io.session.mark(ending),
+    };
+    let registry = hub.registry.clone();
+    let mut entries = lock(&registry);
+    if entries.shut {
+        drop(entries);
+        return io.session.mark(Ending::Shutdown);
+    }
+    if let Some((key, _)) = entries.sessions.get_mut(&io.id) {
+        *key = Some(guard.endpoint_id());
+    }
+    let stream = RelayedStream::new(io, hub.key_cache.clone());
+    hub.clients
+        .register(Config::new(guard, stream, version), hub.metrics.clone());
+}
+
+#[allow(non_camel_case_types)]
+pub struct wi_hub(Arc<Hub>);
+
+#[allow(non_camel_case_types)]
+pub struct wi_hub_session(Arc<Session>);
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn wi_hub_new(access: wi_relay_access) -> *mut wi_hub {
+    let access = CallerAccess::new(access);
+    guard(ptr::null_mut(), || {
+        Box::into_raw(Box::new(wi_hub(Arc::new(Hub {
+            access: Arc::new(access),
+            clients: Clients::default(),
+            key_cache: KeyCache::new(DEFAULT_KEY_CACHE_CAPACITY),
+            metrics: Arc::new(Metrics::default()),
+            registry: Default::default(),
+            shutdown: CancellationToken::new(),
+            finished: RunOnce::new(),
+        }))))
+    })
+}
+
+fn request(
+    client_auth: Option<String>,
+    authorization: Option<String>,
+    query: Option<String>,
+) -> Result<(Option<HeaderValue>, http::request::Parts), String> {
+    let client_auth = client_auth
+        .map(|value| HeaderValue::try_from(value).map_err(|e| format!("{CLIENT_AUTH_HEADER}: {e}")))
+        .transpose()?;
+    let mut builder = http::Request::builder().uri(match query {
+        Some(query) => format!("/relay?{query}"),
+        None => "/relay".into(),
+    });
+    if let Some(authorization) = authorization {
+        builder = builder.header(AUTHORIZATION, authorization);
+    }
+    let request = builder.body(()).map_err(|e| format!("request: {e}"))?;
+    Ok((client_auth, request.into_parts().0))
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn wi_hub_accept(
+    hub: *const wi_hub,
+    version: u32,
+    client_auth: *const c_char,
+    authorization: *const c_char,
+    query: *const c_char,
+) -> *mut wi_hub_session {
+    let hub = unsafe { &*hub }.0.clone();
+    let texts = unsafe { (text(client_auth), text(authorization), text(query)) };
+    guard(ptr::null_mut(), || {
+        let version = match version {
+            1 => ProtocolVersion::V1,
+            2 => ProtocolVersion::V2,
+            _ => return ptr::null_mut(),
+        };
+        let (inbound, inbound_frames) = mpsc::channel(1);
+        let (outbound_frames, outbound) = mpsc::channel(1);
+        let closed = CancellationToken::new();
+        let session = Arc::new(Session {
+            reason: Mutex::new(None),
+            ended: watch::Sender::new(None),
+            closed: closed.clone(),
+            stalled: AtomicBool::new(false),
+            inbound,
+            outbound: tokio::sync::Mutex::new(outbound),
+        });
+        let (id, shut) = {
+            let mut registry = lock(&hub.registry);
+            let id = registry.next;
+            registry.next += 1;
+            registry.sessions.insert(id, (None, session.clone()));
+            (id, registry.shut)
+        };
+        let io = HubIo {
+            id,
+            session: session.clone(),
+            registry: hub.registry.clone(),
+            inbound: inbound_frames,
+            outbound: PollSender::new(outbound_frames),
+            read_closed: Box::pin(closed.clone().cancelled_owned()),
+            write_closed: Box::pin(closed.cancelled_owned()),
+            finished: false,
+        };
+        let started = if shut {
+            Err(Ending::Shutdown)
+        } else {
+            let (client_auth, authorization, query) = texts;
+            request(client_auth, authorization, query)
+                .and_then(|request| runtime().map(|runtime| (runtime, request)))
+                .map_err(Ending::Failed)
+        };
+        match started {
+            Ok((runtime, (client_auth, request))) => {
+                runtime.spawn(serve(hub, io, version, client_auth, request));
+            }
+            Err(ending) => session.mark(ending),
+        }
+        Box::into_raw(Box::new(wi_hub_session(session)))
+    })
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn wi_hub_session_push(
+    session: *const wi_hub_session,
+    bytes: *const u8,
+    len: usize,
+    callback: wi_callback,
+    context: *mut c_void,
+) -> u64 {
+    let session = unsafe { &*session }.0.clone();
+    let frame = if len == 0 {
+        Bytes::new()
+    } else {
+        Bytes::copy_from_slice(unsafe { std::slice::from_raw_parts(bytes, len) })
+    };
+    spawn(callback, context, async move {
+        let taken = tokio::select! {
+            biased;
+            () = session.closed.cancelled() => false,
+            sent = session.inbound.send(frame) => sent.is_ok(),
+        };
+        if taken {
+            Outcome::Ok
+        } else {
+            Outcome::Closed(session.ending().await.message())
+        }
+    })
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn wi_hub_session_pull(
+    session: *const wi_hub_session,
+    callback: wi_callback,
+    context: *mut c_void,
+) -> u64 {
+    let session = unsafe { &*session }.0.clone();
+    spawn(callback, context, async move {
+        let mut outbound = session.outbound.lock().await;
+        tokio::select! {
+            biased;
+            () = session.closed.cancelled() => Outcome::Finished,
+            frame = outbound.recv() => match frame {
+                Some(frame) => Outcome::Bytes(frame.to_vec()),
+                None => Outcome::Finished,
+            },
+        }
+    })
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn wi_hub_session_close(session: *const wi_hub_session) {
+    let session = unsafe { &*session };
+    guard((), || {
+        session.0.mark(Ending::ClientClosed);
+        session.0.closed.cancel();
+    })
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn wi_hub_session_ended(
+    session: *const wi_hub_session,
+    callback: wi_callback,
+    context: *mut c_void,
+) -> u64 {
+    let session = unsafe { &*session }.0.clone();
+    spawn(callback, context, async move {
+        session.ending().await.outcome()
+    })
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn wi_hub_session_free(session: *mut wi_hub_session) {
+    guard((), || {
+        let session = unsafe { Box::from_raw(session) };
+        session.0.mark(Ending::ClientClosed);
+        session.0.closed.cancel();
+    })
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn wi_hub_disconnect(hub: *const wi_hub, public_key: *const u8) -> bool {
+    let hub = unsafe { &*hub };
+    let key = unsafe { key(public_key) };
+    guard(false, || {
+        let Ok(key) = PublicKey::from_bytes(&key) else {
+            return false;
+        };
+        for (client, session) in lock(&hub.0.registry).sessions.values() {
+            if *client == Some(key) {
+                session.mark(Ending::Disconnected);
+            }
+        }
+        hub.0.clients.disconnect(key, None)
+    })
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn wi_hub_shutdown(
+    hub: *const wi_hub,
+    callback: wi_callback,
+    context: *mut c_void,
+) -> u64 {
+    let hub = unsafe { &*hub }.0.clone();
+    let finished = hub.finished.run((), || hub.clone().shut_down());
+    spawn(callback, context, async move {
+        finished.await;
+        Outcome::Ok
+    })
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn wi_hub_free(hub: *mut wi_hub) {
+    guard((), || {
+        let hub = unsafe { Box::from_raw(hub) };
+        drop(hub.0.finished.run((), || hub.0.clone().shut_down()));
+    })
+}

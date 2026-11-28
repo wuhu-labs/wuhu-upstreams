@@ -1,4 +1,4 @@
-/* Wuhu's C ABI over iroh 1.x: endpoints, connections, QUIC streams and an embedded relay.
+/* Wuhu's C ABI over iroh 1.x: endpoints, connections, QUIC streams, an embedded relay and a hub.
  *
  * Threading: every function may be called from any thread. The library runs one multi-threaded
  * runtime per process, created on first use. Callbacks run on one of its threads (or, for a
@@ -354,6 +354,80 @@ uint64_t wi_relay_shutdown(const wi_relay *relay, wi_callback callback, void *co
 
 /* Drops the handle; a relay not shut down is shut down in the background. */
 void wi_relay_free(wi_relay *relay);
+
+/* ---- Relay hub --------------------------------------------------------------------------- */
+
+/* An iroh relay without a listener. The caller serves the relay's WebSocket upgrade itself and
+ * hands each upgraded session to wi_hub_accept: one binary WebSocket message is one frame, in
+ * either direction. Clients of one hub relay to each other as on one relay. */
+typedef struct wi_hub wi_hub;
+typedef struct wi_hub_session wi_hub_session;
+
+/* Why a session ended: the code of wi_hub_session_ended's WI_CLOSED result. */
+typedef enum wi_hub_ending {
+  /* The client closed its side (wi_hub_session_close, or wi_hub_session_free). */
+  WI_HUB_CLIENT_CLOSED = 0,
+  /* Admission refused the client; the client was told so before the session ended. */
+  WI_HUB_REFUSED = 1,
+  /* wi_hub_disconnect named the client's key. */
+  WI_HUB_DISCONNECTED = 2,
+  WI_HUB_SHUTDOWN = 3,
+  /* message says what failed: the handshake, a client that took no frame for 2 s while the hub
+   * had one to send it, or the relay protocol (a frame it could not read, a ping not answered). */
+  WI_HUB_FAILED = 4,
+} wi_hub_ending;
+
+/* A hub admitting clients through `access`, exactly as wi_relay_spawn's: on_connect after the
+ * relay handshake authenticated a client, on_disconnect when an admitted session ends. The hub
+ * owns `access` from this call on. NULL only on failure. */
+wi_hub *wi_hub_new(wi_relay_access access);
+
+/* Starts one session for an upgraded WebSocket. `version` is the negotiated subprotocol: 1 for
+ * "iroh-relay-v1", 2 for "iroh-relay-v2" (any other is NULL). `client_auth` is the request's
+ * x-iroh-relay-client-auth-v1 header value; the hub sees no TLS session, so it never verifies and
+ * the handshake falls back to its challenge, one round trip more. `authorization` (the
+ * Authorization header value) and `query` (the request URI's query, no '?') give on_connect its
+ * auth_token. Each may be NULL. The session is the caller's to free. */
+wi_hub_session *wi_hub_accept(const wi_hub *hub, uint32_t version, const char *client_auth,
+                              const char *authorization, const char *query);
+
+/* Hands the session one frame the client sent, copied before the call returns. OK once the
+ * session holds it: a session holds one unread frame, so a push waits while the one before it is
+ * unread, and the client's socket is read no faster than the relay reads frames. CLOSED once the
+ * session has ended, the frame dropped; message says why. One pending push per session. */
+uint64_t wi_hub_session_push(const wi_hub_session *session, const uint8_t *bytes, size_t len,
+                             wi_callback callback, void *context);
+
+/* The next frame for the client: OK with bytes and len. The relay keeps up to 512 packets queued
+ * for a client and drops those that arrive while the queue is full (QUIC above retransmits); a
+ * frame the caller has not pulled holds the relay's next write, and a write held 2 s ends the
+ * session WI_HUB_FAILED. FINISHED once the session has ended and its frames were pulled, at once
+ * after wi_hub_session_close. One pending pull per session. */
+uint64_t wi_hub_session_pull(const wi_hub_session *session, wi_callback callback, void *context);
+
+/* The client's socket is closed both ways: the session ends WI_HUB_CLIENT_CLOSED unless it ended
+ * already, and pending and later pushes and pulls end at once. */
+void wi_hub_session_close(const wi_hub_session *session);
+
+/* WI_CLOSED once the session has ended: code is its wi_hub_ending, message says why. Any number
+ * of calls. */
+uint64_t wi_hub_session_ended(const wi_hub_session *session, wi_callback callback,
+                              void *context);
+
+/* Drops the handle; a session not ended is closed. */
+void wi_hub_session_free(wi_hub_session *session);
+
+/* Ends every admitted session of `public_key` WI_HUB_DISCONNECTED; false when it had none. A
+ * session still in its handshake is left alone. */
+bool wi_hub_disconnect(const wi_hub *hub, const uint8_t public_key[32]);
+
+/* Ends every session WI_HUB_SHUTDOWN, those still in their handshake or admission included, and
+ * every later one at once. OK once all have ended. The shutdown runs to its end even when this
+ * call is cancelled; a later call waits for the same shutdown. */
+uint64_t wi_hub_shutdown(const wi_hub *hub, wi_callback callback, void *context);
+
+/* Drops the handle; a hub not shut down is shut down in the background. */
+void wi_hub_free(wi_hub *hub);
 
 /* ---- Watch ------------------------------------------------------------------------------- */
 

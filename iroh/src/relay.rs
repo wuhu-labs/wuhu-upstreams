@@ -33,11 +33,22 @@ pub struct wi_relay_access {
 }
 
 #[derive(Debug)]
-struct CallerAccess {
+pub(crate) struct CallerAccess {
     context: usize,
     on_connect: Option<OnConnect>,
     on_disconnect: Option<unsafe extern "C" fn(*mut c_void, *const u8, u64)>,
     release: Option<unsafe extern "C" fn(*mut c_void)>,
+}
+
+impl CallerAccess {
+    pub(crate) fn new(access: wi_relay_access) -> Self {
+        CallerAccess {
+            context: access.context as usize,
+            on_connect: access.on_connect,
+            on_disconnect: access.on_disconnect,
+            release: access.release,
+        }
+    }
 }
 
 impl Drop for CallerAccess {
@@ -145,12 +156,7 @@ pub unsafe extern "C" fn wi_relay_spawn(
     callback: wi_callback,
     context: *mut c_void,
 ) -> u64 {
-    let access = CallerAccess {
-        context: access.context as usize,
-        on_connect: access.on_connect,
-        on_disconnect: access.on_disconnect,
-        release: access.release,
-    };
+    let access = CallerAccess::new(access);
     let address = unsafe { text(address) };
     let pem = unsafe { (text(cert_chain_pem), text(key_pem)) };
     spawn(callback, context, async move {
