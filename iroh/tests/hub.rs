@@ -106,6 +106,9 @@ struct Accepted {
     seen: Mutex<Seen>,
     /// While false the acceptor pulls nothing from the session.
     draining: watch::Sender<bool>,
+    /// While false the acceptor writes nothing it pulled, and so pulls nothing more: its write
+    /// holds.
+    writing: watch::Sender<bool>,
 }
 
 impl Accepted {
@@ -353,6 +356,7 @@ async fn serve(mut stream: TcpStream, hub: usize, sessions: Arc<Mutex<Vec<Arc<Ac
             ending: None,
         }),
         draining: watch::Sender::new(true),
+        writing: watch::Sender::new(true),
     });
     sessions.lock().unwrap().push(accepted.clone());
 
@@ -381,6 +385,7 @@ async fn serve(mut stream: TcpStream, hub: usize, sessions: Arc<Mutex<Vec<Arc<Ac
         unsafe { wi_hub_session_close(session as *const c_void) };
     });
     let mut draining = accepted.draining.subscribe();
+    let mut writes = accepted.writing.subscribe();
     let writing = tokio::spawn(async move {
         loop {
             if draining.wait_for(|on| *on).await.is_err() {
@@ -390,6 +395,9 @@ async fn serve(mut stream: TcpStream, hub: usize, sessions: Arc<Mutex<Vec<Arc<Ac
                 op(|cb, cx| unsafe { wi_hub_session_pull(session as *const c_void, cb, cx) }).await;
             if pulled.status != 0 {
                 let _ = outgoing.close().await;
+                return;
+            }
+            if writes.wait_for(|on| *on).await.is_err() {
                 return;
             }
             let message = tokio_websockets::Message::binary(Bytes::from(pulled.bytes));
@@ -525,6 +533,54 @@ fn admission_sees_the_bearer_token_and_a_refused_key_ends_its_session_refused() 
     assert_eq!(connected_home(refused), None);
     ok(call(|cb, cx| unsafe { wi_endpoint_close(refused, cb, cx) }));
     unsafe { wi_endpoint_free(refused) };
+}
+
+#[test]
+fn a_refusal_whose_write_holds_ends_failed_at_the_two_second_write_timeout() {
+    let bridge = Bridge::new();
+    bridge.admission.refused.lock().unwrap().push(key_of(76));
+    *bridge.admission.holding.lock().unwrap() = true;
+    let binding = std::thread::spawn({
+        let url = bridge.url.clone();
+        move || bind(76, &url) as usize
+    });
+    let session = bridge.session(0);
+    assert!(
+        eventually(Duration::from_secs(5), || !bridge
+            .admission
+            .held
+            .lock()
+            .unwrap()
+            .is_empty()),
+        "the client waits in admission"
+    );
+    // The acceptor's pull in flight takes the refusal, and its write of it holds.
+    session.writing.send_replace(false);
+    let started = Instant::now();
+    for (_, admission) in bridge.admission.held.lock().unwrap().drain(..) {
+        unsafe { wi_admission_complete(admission as *mut c_void, false) };
+    }
+    assert!(
+        eventually(Duration::from_secs(4), || session.ending().is_some()),
+        "the refused session ended"
+    );
+    let elapsed = started.elapsed();
+    let (code, message) = session.ending().unwrap();
+    assert_eq!(
+        code, FAILED,
+        "a refusal nobody pulled after ended {code}: {message}"
+    );
+    assert!(message.contains("2 s"), "{message}");
+    assert!(
+        elapsed >= Duration::from_secs(2) && elapsed < Duration::from_secs(4),
+        "ended after {elapsed:?}"
+    );
+    *bridge.admission.holding.lock().unwrap() = false;
+    let endpoint = binding.join().unwrap() as *mut c_void;
+    ok(call(|cb, cx| unsafe {
+        wi_endpoint_close(endpoint, cb, cx)
+    }));
+    unsafe { wi_endpoint_free(endpoint) };
 }
 
 #[test]
