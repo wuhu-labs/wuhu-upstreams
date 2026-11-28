@@ -29,7 +29,7 @@ use iroh_relay::{
         clients::Clients, streams::RelayedStream,
     },
 };
-use tokio::sync::{mpsc, watch};
+use tokio::sync::{Notify, mpsc, watch};
 use tokio_util::sync::{CancellationToken, PollSender, WaitForCancellationFutureOwned};
 
 use crate::{
@@ -40,6 +40,10 @@ use crate::{
 /// The embedded relay's: iroh-relay's ESTABLISH_TIMEOUT.
 const ESTABLISH_TIMEOUT: Duration = Duration::from_secs(30);
 const WRITE_TIMEOUT: &str = "the client took no frame for 2 s while the relay had one to send";
+/// As long as the relay waits for a client to take a frame: iroh-relay's SERVER_WRITE_TIMEOUT.
+const REFUSAL_TIMEOUT: Duration = Duration::from_secs(2);
+const REFUSAL_HELD: &str =
+    "the caller pulled no frame for 2 s after it took the refusal, so it may never have gone out";
 const ENDED: &str =
     "the relay ended the session: a frame it could not read, or no answer to its ping";
 
@@ -83,6 +87,11 @@ struct Session {
     ended: watch::Sender<Option<Ending>>,
     closed: CancellationToken,
     stalled: AtomicBool,
+    /// Set once the refusal is queued for the caller to pull.
+    refusing: AtomicBool,
+    /// Notified by a pull that starts once the refusal was queued and finds nothing queued: the
+    /// caller took the refusal and came back, so its write of it returned.
+    refusal_out: Notify,
     inbound: mpsc::Sender<Bytes>,
     outbound: tokio::sync::Mutex<mpsc::Receiver<Bytes>>,
 }
@@ -256,7 +265,13 @@ async fn admit(
         }
         denied => {
             let _ = authentication.authorize_if(denied, io).await;
-            Err(Ending::Refused)
+            // Refused once the caller's next pull says the refusal went out; a caller whose write
+            // of it holds ends failed, so it aborts its transport.
+            io.session.refusing.store(true, Ordering::SeqCst);
+            match tokio::time::timeout(REFUSAL_TIMEOUT, io.session.refusal_out.notified()).await {
+                Ok(()) => Err(Ending::Refused),
+                Err(_) => Err(Ending::Failed(REFUSAL_HELD.into())),
+            }
         }
     }
 }
@@ -365,6 +380,8 @@ pub unsafe extern "C" fn wi_hub_accept(
             ended: watch::Sender::new(None),
             closed: closed.clone(),
             stalled: AtomicBool::new(false),
+            refusing: AtomicBool::new(false),
+            refusal_out: Notify::new(),
             inbound,
             outbound: tokio::sync::Mutex::new(outbound),
         });
@@ -440,6 +457,9 @@ pub unsafe extern "C" fn wi_hub_session_pull(
     let session = unsafe { &*session }.0.clone();
     spawn(callback, context, async move {
         let mut outbound = session.outbound.lock().await;
+        if session.refusing.load(Ordering::SeqCst) && outbound.is_empty() {
+            session.refusal_out.notify_one();
+        }
         tokio::select! {
             biased;
             () = session.closed.cancelled() => Outcome::Finished,
