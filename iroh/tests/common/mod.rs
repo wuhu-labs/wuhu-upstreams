@@ -23,11 +23,34 @@ pub struct WiResult {
 
 pub type Callback = unsafe extern "C" fn(*mut c_void, *const WiResult);
 
+pub type OnConnect = unsafe extern "C" fn(*mut c_void, *const u8, u64, *const c_char, *mut c_void);
+
+/// An `on_connect` that decides its admission at once with what `$decide` returns.
+#[macro_export]
+macro_rules! deciding {
+    ($decide:path) => {{
+        unsafe extern "C" fn decided(
+            context: *mut ::std::ffi::c_void,
+            key: *const u8,
+            connection: u64,
+            token: *const ::std::ffi::c_char,
+            admission: *mut ::std::ffi::c_void,
+        ) {
+            unsafe {
+                $crate::common::wi_admission_complete(
+                    admission,
+                    $decide(context, key, connection, token),
+                )
+            }
+        }
+        decided as $crate::common::OnConnect
+    }};
+}
+
 #[repr(C)]
 pub struct Access {
     pub context: *mut c_void,
-    pub on_connect:
-        Option<unsafe extern "C" fn(*mut c_void, *const u8, u64, *const c_char) -> bool>,
+    pub on_connect: Option<OnConnect>,
     pub on_disconnect: Option<unsafe extern "C" fn(*mut c_void, *const u8, u64)>,
     pub release: Option<unsafe extern "C" fn(*mut c_void)>,
 }
@@ -123,6 +146,7 @@ unsafe extern "C" {
     pub fn wi_relay_address(relay: *const c_void, out: *mut c_char, capacity: usize) -> usize;
     pub fn wi_relay_disconnect(relay: *const c_void, key: *const u8) -> bool;
     pub fn wi_relay_free(relay: *mut c_void);
+    pub fn wi_admission_complete(admission: *mut c_void, admit: bool);
     pub fn wi_endpoint_bind(
         secret: *const u8,
         relays: *const RelayEntry,
@@ -260,7 +284,7 @@ pub unsafe extern "C" fn admit(_: *mut c_void, _key: *const u8, _: u64, _: *cons
 pub fn spawn_relay() -> (*mut c_void, CString) {
     let access = Access {
         context: ptr::null_mut(),
-        on_connect: Some(admit),
+        on_connect: Some(deciding!(admit)),
         on_disconnect: None,
         release: None,
     };
@@ -268,7 +292,7 @@ pub fn spawn_relay() -> (*mut c_void, CString) {
 }
 
 pub fn spawn_relay_with(
-    on_connect: unsafe extern "C" fn(*mut c_void, *const u8, u64, *const c_char) -> bool,
+    on_connect: OnConnect,
     on_disconnect: unsafe extern "C" fn(*mut c_void, *const u8, u64),
 ) -> (*mut c_void, CString) {
     spawn_relay_access(Access {

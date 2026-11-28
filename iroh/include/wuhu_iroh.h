@@ -306,19 +306,28 @@ void wi_recv_free(wi_recv *recv);
 
 /* ---- Relay ------------------------------------------------------------------------------- */
 
+/* One client's admission, undecided until wi_admission_complete. */
+typedef struct wi_admission wi_admission;
+
 /* Admission for the relay. on_connect runs for each client the relay handshake authenticated and
- * decides whether it is admitted; `auth_token` is the client's bearer token (its Authorization
- * header, else its `token` query parameter), NUL-terminated and valid during the call, or NULL;
- * on_disconnect runs exactly once for each admitted connection when it ends. `connection` is
- * unique per process. Both may run concurrently on runtime threads. release(context) runs once,
- * after the last callback, when the relay is gone. */
+ * returns at once; the client is admitted or refused when wi_admission_complete decides
+ * `admission`, from any thread, and waits until then, holding no runtime thread. `auth_token` is
+ * the client's bearer token (its Authorization header, else its `token` query parameter),
+ * NUL-terminated and valid during the call, or NULL. on_disconnect runs exactly once for each
+ * admitted connection when it ends. `connection` is unique per process. Both may run concurrently
+ * on runtime threads. release(context) runs once, after the last callback, when the relay is
+ * gone. */
 typedef struct wi_relay_access {
   void *context;
-  bool (*on_connect)(void *context, const uint8_t public_key[32], uint64_t connection,
-                     const char *auth_token);
+  void (*on_connect)(void *context, const uint8_t public_key[32], uint64_t connection,
+                     const char *auth_token, wi_admission *admission);
   void (*on_disconnect)(void *context, const uint8_t public_key[32], uint64_t connection);
   void (*release)(void *context);
 } wi_relay_access;
+
+/* Admits the client (`admit` true) or refuses it, and frees `admission`: exactly once for each
+ * admission on_connect was handed. */
+void wi_admission_complete(wi_admission *admission, bool admit);
 
 /* Serves an iroh relay on `address` ("host:port", port 0 picks one): over plain HTTP when both
  * PEM texts are NULL (for a TLS-terminating proxy in front of it), over HTTPS with that
