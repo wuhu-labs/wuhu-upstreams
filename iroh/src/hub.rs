@@ -12,6 +12,7 @@ use std::{
         atomic::{AtomicBool, Ordering},
     },
     task::{Context, Poll},
+    time::Duration,
 };
 
 use bytes::Bytes;
@@ -36,6 +37,8 @@ use crate::{
     relay::{CallerAccess, wi_relay_access},
 };
 
+/// The embedded relay's: iroh-relay's ESTABLISH_TIMEOUT.
+const ESTABLISH_TIMEOUT: Duration = Duration::from_secs(30);
 const WRITE_TIMEOUT: &str = "the client took no frame for 2 s while the relay had one to send";
 const ENDED: &str =
     "the relay ended the session: a frame it could not read, or no answer to its ping";
@@ -115,6 +118,8 @@ struct Hub {
     registry: Arc<Mutex<Registry>>,
     shutdown: CancellationToken,
     finished: RunOnce<()>,
+    /// How long a session has, from its accept, to finish the relay handshake and admission.
+    establish_timeout: Mutex<Duration>,
     #[cfg(feature = "test-hooks")]
     while_disconnecting: Mutex<Option<Box<dyn FnOnce() + Send>>>,
 }
@@ -306,6 +311,7 @@ pub unsafe extern "C" fn wi_hub_new(access: wi_relay_access) -> *mut wi_hub {
             registry: Default::default(),
             shutdown: CancellationToken::new(),
             finished: RunOnce::new(),
+            establish_timeout: Mutex::new(ESTABLISH_TIMEOUT),
             #[cfg(feature = "test-hooks")]
             while_disconnecting: Mutex::new(None),
         }))))
@@ -523,4 +529,10 @@ pub unsafe extern "C" fn wi_hub_free(hub: *mut wi_hub) {
 pub unsafe fn while_disconnecting(hub: *const c_void, hook: Box<dyn FnOnce() + Send>) {
     let hub = unsafe { &*(hub as *const wi_hub) };
     *lock(&hub.0.while_disconnecting) = Some(hook);
+}
+
+#[cfg(feature = "test-hooks")]
+pub unsafe fn set_establish_timeout(hub: *const c_void, timeout: Duration) {
+    let hub = unsafe { &*(hub as *const wi_hub) };
+    *lock(&hub.0.establish_timeout) = timeout;
 }

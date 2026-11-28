@@ -315,12 +315,16 @@ typedef struct wi_admission wi_admission;
  * the client's bearer token (its Authorization header, else its `token` query parameter),
  * NUL-terminated and valid during the call, or NULL. on_disconnect runs exactly once for each
  * admitted connection when it ends. `connection` is unique per process. Both may run concurrently
- * on runtime threads. release(context) runs once, after the last callback, when the relay is
+ * on runtime threads. on_abandon, which may be NULL, runs at most once for a connection whose
+ * decision the relay stopped waiting for: its establishment deadline passed or the relay shut
+ * down. The caller stops deciding and, unless it already did, completes the admission at once;
+ * the decision is ignored. release(context) runs once, after the last callback, when the relay is
  * gone. */
 typedef struct wi_relay_access {
   void *context;
   void (*on_connect)(void *context, const uint8_t public_key[32], uint64_t connection,
                      const char *auth_token, wi_admission *admission);
+  void (*on_abandon)(void *context, uint64_t connection);
   void (*on_disconnect)(void *context, const uint8_t public_key[32], uint64_t connection);
   void (*release)(void *context);
 } wi_relay_access;

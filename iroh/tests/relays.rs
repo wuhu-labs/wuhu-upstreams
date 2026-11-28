@@ -82,6 +82,7 @@ fn door_relay(
     let (relay, url) = spawn_relay_access(Access {
         context: door as *const Door as *mut c_void,
         on_connect: Some(deciding!(knock)),
+        on_abandon: None,
         on_disconnect: None,
         release: None,
     });
@@ -107,6 +108,7 @@ fn noting_relay() -> (*mut c_void, CString, &'static Seen) {
     let (relay, url) = spawn_relay_access(Access {
         context: seen as *const Seen as *mut c_void,
         on_connect: Some(deciding!(note)),
+        on_abandon: None,
         on_disconnect: None,
         release: None,
     });
@@ -322,6 +324,7 @@ fn a_relay_that_refuses_the_endpoint_is_redialled_with_backoff_only_and_each_red
     let (relay, url) = spawn_relay_access(Access {
         context: ptr::null_mut(),
         on_connect: Some(deciding!(deny)),
+        on_abandon: None,
         on_disconnect: None,
         release: None,
     });
@@ -512,6 +515,7 @@ fn a_home_relay_that_answers_probes_but_refuses_every_connection_loses_home_to_o
     let (relay_a, url_a) = spawn_relay_access(Access {
         context: ptr::null_mut(),
         on_connect: Some(deciding!(deny)),
+        on_abandon: None,
         on_disconnect: None,
         release: None,
     });
@@ -884,6 +888,7 @@ fn holding_relay() -> (*mut c_void, CString, &'static Holding) {
     let (relay, direct) = spawn_relay_access(Access {
         context: holding as *const Holding as *mut c_void,
         on_connect: Some(deciding!(admit_unless_refusing)),
+        on_abandon: None,
         on_disconnect: None,
         release: None,
     });
@@ -964,6 +969,7 @@ fn a_dial_naming_a_failed_relay_leaves_another_relays_upgrade_in_flight_alone() 
     let (relay_a, url_a) = spawn_relay_access(Access {
         context: ptr::null_mut(),
         on_connect: Some(deciding!(deny)),
+        on_abandon: None,
         on_disconnect: None,
         release: None,
     });
@@ -1161,6 +1167,7 @@ fn admissions_still_undecided_on_every_runtime_thread_leave_another_client_admit
     let (relay, url) = spawn_relay_access(Access {
         context: parking as *const Parking as *mut c_void,
         on_connect: Some(park_the_first),
+        on_abandon: None,
         on_disconnect: None,
         release: None,
     });
