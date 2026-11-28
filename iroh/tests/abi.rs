@@ -334,6 +334,7 @@ fn a_relay_with_its_own_certificate_serves_https_on_its_address() {
     let access = Access {
         context: ptr::null_mut(),
         on_connect: Some(deciding!(admit)),
+        on_abandon: None,
         on_disconnect: None,
         release: None,
     };
@@ -384,6 +385,7 @@ fn a_relay_with_its_own_certificate_serves_https_on_its_address() {
         let access = Access {
             context: ptr::null_mut(),
             on_connect: None,
+            on_abandon: None,
             on_disconnect: None,
             release: None,
         };

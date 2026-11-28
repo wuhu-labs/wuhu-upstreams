@@ -28,6 +28,7 @@ pub struct wi_admission(oneshot::Sender<bool>);
 pub struct wi_relay_access {
     context: *mut c_void,
     on_connect: Option<OnConnect>,
+    on_abandon: Option<unsafe extern "C" fn(*mut c_void, u64)>,
     on_disconnect: Option<unsafe extern "C" fn(*mut c_void, *const u8, u64)>,
     release: Option<unsafe extern "C" fn(*mut c_void)>,
 }
@@ -36,6 +37,7 @@ pub struct wi_relay_access {
 pub(crate) struct CallerAccess {
     context: usize,
     on_connect: Option<OnConnect>,
+    on_abandon: Option<unsafe extern "C" fn(*mut c_void, u64)>,
     on_disconnect: Option<unsafe extern "C" fn(*mut c_void, *const u8, u64)>,
     release: Option<unsafe extern "C" fn(*mut c_void)>,
 }
@@ -45,6 +47,7 @@ impl CallerAccess {
         CallerAccess {
             context: access.context as usize,
             on_connect: access.on_connect,
+            on_abandon: access.on_abandon,
             on_disconnect: access.on_disconnect,
             release: access.release,
         }

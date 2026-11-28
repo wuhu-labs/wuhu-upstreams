@@ -120,15 +120,17 @@ struct Admission {
     refused: Mutex<Vec<[u8; 32]>>,
     tokens: Mutex<Vec<([u8; 32], Option<String>)>>,
     gone: Mutex<Vec<[u8; 32]>>,
-    /// Admissions held undecided, while `holding`.
+    /// Admissions held undecided, while `holding`, by connection.
     holding: Mutex<bool>,
-    held: Mutex<Vec<usize>>,
+    held: Mutex<Vec<(u64, usize)>>,
+    /// Connections whose admission the hub abandoned.
+    abandoned: Mutex<Vec<u64>>,
 }
 
 unsafe extern "C" fn decide(
     context: *mut c_void,
     key: *const u8,
-    _: u64,
+    connection: u64,
     token: *const c_char,
     admission: *mut c_void,
 ) {
@@ -141,11 +143,25 @@ unsafe extern "C" fn decide(
     });
     this.tokens.lock().unwrap().push((key, token));
     if *this.holding.lock().unwrap() {
-        this.held.lock().unwrap().push(admission as usize);
+        this.held
+            .lock()
+            .unwrap()
+            .push((connection, admission as usize));
         return;
     }
     let admit = !this.refused.lock().unwrap().contains(&key);
     unsafe { wi_admission_complete(admission, admit) };
+}
+
+/// Completes an abandoned admission still held, as the contract asks.
+unsafe extern "C" fn abandon(context: *mut c_void, connection: u64) {
+    let this = unsafe { &*(context as *const Admission) };
+    this.abandoned.lock().unwrap().push(connection);
+    let mut held = this.held.lock().unwrap();
+    if let Some(index) = held.iter().position(|(c, _)| *c == connection) {
+        let (_, admission) = held.remove(index);
+        unsafe { wi_admission_complete(admission as *mut c_void, false) };
+    }
 }
 
 unsafe extern "C" fn gone(context: *mut c_void, key: *const u8, _: u64) {
@@ -173,6 +189,7 @@ impl Bridge {
             wi_hub_new(Access {
                 context: Arc::as_ptr(&admission) as *mut c_void,
                 on_connect: Some(decide),
+                on_abandon: Some(abandon),
                 on_disconnect: Some(gone),
                 release: None,
             })
@@ -667,10 +684,91 @@ fn shutdown_ends_every_session_admitted_or_in_admission_and_every_later_one() {
         "a push to an ended session is CLOSED: {pushed:?}"
     );
     unsafe { wi_hub_session_free(later) };
-    for admission in bridge.admission.held.lock().unwrap().drain(..) {
+    assert!(
+        bridge.admission.held.lock().unwrap().is_empty(),
+        "the admission undecided at shutdown was abandoned, and the abandon completed it"
+    );
+    assert_eq!(bridge.admission.abandoned.lock().unwrap().len(), 1);
+    let endpoint = admitting.join().unwrap() as *mut c_void;
+    ok(call(|cb, cx| unsafe {
+        wi_endpoint_close(endpoint, cb, cx)
+    }));
+    unsafe { wi_endpoint_free(endpoint) };
+}
+
+#[test]
+fn a_session_that_never_answers_the_challenge_ends_failed_at_the_establishment_deadline() {
+    let bridge = Bridge::new();
+    unsafe { wuhu_iroh::set_establish_timeout(bridge.hub(), Duration::from_millis(300)) };
+    let started = Instant::now();
+    let raw = unsafe { wi_hub_accept(bridge.hub(), 2, ptr::null(), ptr::null(), ptr::null()) };
+    let challenge = ok(call(|cb, cx| unsafe { wi_hub_session_pull(raw, cb, cx) }));
+    assert!(!challenge.bytes.is_empty(), "the relay sent its challenge");
+    let ended = call(|cb, cx| unsafe { wi_hub_session_ended(raw, cb, cx) });
+    let ended = ended
+        .recv_timeout(Duration::from_secs(2))
+        .expect("the unanswered session ended at its deadline");
+    assert_eq!(ended.status, 4, "{ended:?}");
+    assert_eq!(ended.code, FAILED, "{ended:?}");
+    assert!(ended.message.contains("within 300ms"), "{ended:?}");
+    assert!(started.elapsed() >= Duration::from_millis(300));
+    unsafe { wi_hub_session_free(raw) };
+}
+
+#[test]
+fn an_admission_undecided_at_the_establishment_deadline_is_abandoned_and_its_session_ends_failed() {
+    let bridge = Bridge::new();
+    unsafe { wuhu_iroh::set_establish_timeout(bridge.hub(), Duration::from_millis(500)) };
+    *bridge.admission.holding.lock().unwrap() = true;
+    let binding = std::thread::spawn({
+        let url = bridge.url.clone();
+        move || bind(74, &url) as usize
+    });
+    let session = bridge.session(0);
+    assert!(
+        eventually(Duration::from_secs(5), || !bridge
+            .admission
+            .held
+            .lock()
+            .unwrap()
+            .is_empty()),
+        "the client waits in admission"
+    );
+    let connection = bridge.admission.held.lock().unwrap()[0].0;
+    assert!(
+        eventually(Duration::from_secs(2), || session.ending().is_some()),
+        "the session ended at its deadline"
+    );
+    let (code, message) = session.ending().unwrap();
+    assert_eq!(code, FAILED, "{message}");
+    assert!(message.contains("within 500ms"), "{message}");
+    assert!(
+        bridge
+            .admission
+            .abandoned
+            .lock()
+            .unwrap()
+            .contains(&connection)
+    );
+    assert!(
+        !bridge
+            .admission
+            .held
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(c, _)| *c == connection),
+        "the abandon completed the admission"
+    );
+    assert!(
+        bridge.admission.gone.lock().unwrap().is_empty(),
+        "a client never admitted never disconnects"
+    );
+    *bridge.admission.holding.lock().unwrap() = false;
+    for (_, admission) in bridge.admission.held.lock().unwrap().drain(..) {
         unsafe { wi_admission_complete(admission as *mut c_void, true) };
     }
-    let endpoint = admitting.join().unwrap() as *mut c_void;
+    let endpoint = binding.join().unwrap() as *mut c_void;
     ok(call(|cb, cx| unsafe {
         wi_endpoint_close(endpoint, cb, cx)
     }));

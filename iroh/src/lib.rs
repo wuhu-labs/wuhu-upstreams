@@ -27,3 +27,8 @@ pub use relay::pongs_sent;
 /// (a `wi_hub`) runs `hook` once, after it has chosen the sessions it ends and before it returns.
 #[cfg(feature = "test-hooks")]
 pub use hub::while_disconnecting;
+
+/// For the crate's own tests (the `test-hooks` feature): how long a later session of `hub` (a
+/// `wi_hub`) has to finish its relay handshake and admission, 30 s otherwise.
+#[cfg(feature = "test-hooks")]
+pub use hub::set_establish_timeout;

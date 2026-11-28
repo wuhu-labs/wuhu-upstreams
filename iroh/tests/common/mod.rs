@@ -51,6 +51,7 @@ macro_rules! deciding {
 pub struct Access {
     pub context: *mut c_void,
     pub on_connect: Option<OnConnect>,
+    pub on_abandon: Option<unsafe extern "C" fn(*mut c_void, u64)>,
     pub on_disconnect: Option<unsafe extern "C" fn(*mut c_void, *const u8, u64)>,
     pub release: Option<unsafe extern "C" fn(*mut c_void)>,
 }
@@ -285,6 +286,7 @@ pub fn spawn_relay() -> (*mut c_void, CString) {
     let access = Access {
         context: ptr::null_mut(),
         on_connect: Some(deciding!(admit)),
+        on_abandon: None,
         on_disconnect: None,
         release: None,
     };
@@ -298,6 +300,7 @@ pub fn spawn_relay_with(
     spawn_relay_access(Access {
         context: ptr::null_mut(),
         on_connect: Some(on_connect),
+        on_abandon: None,
         on_disconnect: Some(on_disconnect),
         release: None,
     })
