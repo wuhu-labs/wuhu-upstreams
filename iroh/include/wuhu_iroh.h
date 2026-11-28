@@ -371,13 +371,16 @@ typedef struct wi_hub_session wi_hub_session;
 typedef enum wi_hub_ending {
   /* The client closed its side (wi_hub_session_close, or wi_hub_session_free). */
   WI_HUB_CLIENT_CLOSED = 0,
-  /* Admission refused the client; the client was told so before the session ended. */
+  /* Admission refused the client, and the refusal went out: the caller pulled again after it
+   * took the refusal, so its write of it returned. */
   WI_HUB_REFUSED = 1,
   /* wi_hub_disconnect named the client's key. */
   WI_HUB_DISCONNECTED = 2,
   WI_HUB_SHUTDOWN = 3,
   /* message says what failed: the handshake, a client that took no frame for 2 s while the hub
-   * had one to send it, or the relay protocol (a frame it could not read, a ping not answered). */
+   * had one to send it, a refusal after which the caller pulled nothing for 2 s (its write of the
+   * refusal may hold: abort the transport), or the relay protocol (a frame it could not read, a
+   * ping not answered). */
   WI_HUB_FAILED = 4,
 } wi_hub_ending;
 
