@@ -13,7 +13,7 @@ use common::*;
 /// cancel lands mid-close, after iroh marked the endpoint closing and before it stopped.
 #[test]
 fn a_close_cancelled_midway_still_runs_to_its_end() {
-    let (relay, url) = spawn_relay_with(admit_unless_shut_out, record_gone);
+    let (relay, url) = spawn_relay_with(deciding!(admit_unless_shut_out), record_gone);
     let server = bind(3, &url);
     let client = bind(4, &url);
     let (mut server_key, mut client_key) = ([0u8; 32], [0u8; 32]);
@@ -333,7 +333,7 @@ fn a_relay_with_its_own_certificate_serves_https_on_its_address() {
     let address = CString::new("127.0.0.1:0").unwrap();
     let access = Access {
         context: ptr::null_mut(),
-        on_connect: Some(admit),
+        on_connect: Some(deciding!(admit)),
         on_disconnect: None,
         release: None,
     };

@@ -81,7 +81,7 @@ fn door_relay(
     }));
     let (relay, url) = spawn_relay_access(Access {
         context: door as *const Door as *mut c_void,
-        on_connect: Some(knock),
+        on_connect: Some(deciding!(knock)),
         on_disconnect: None,
         release: None,
     });
@@ -106,7 +106,7 @@ fn noting_relay() -> (*mut c_void, CString, &'static Seen) {
     let seen: &'static Seen = Box::leak(Box::default());
     let (relay, url) = spawn_relay_access(Access {
         context: seen as *const Seen as *mut c_void,
-        on_connect: Some(note),
+        on_connect: Some(deciding!(note)),
         on_disconnect: None,
         release: None,
     });
@@ -321,7 +321,7 @@ fn a_relay_that_refuses_the_endpoint_is_redialled_with_backoff_only_and_each_red
  {
     let (relay, url) = spawn_relay_access(Access {
         context: ptr::null_mut(),
-        on_connect: Some(deny),
+        on_connect: Some(deciding!(deny)),
         on_disconnect: None,
         release: None,
     });
@@ -511,7 +511,7 @@ fn a_home_relay_that_answers_probes_but_refuses_every_connection_loses_home_to_o
  {
     let (relay_a, url_a) = spawn_relay_access(Access {
         context: ptr::null_mut(),
-        on_connect: Some(deny),
+        on_connect: Some(deciding!(deny)),
         on_disconnect: None,
         release: None,
     });
@@ -558,7 +558,7 @@ fn a_home_relay_that_answers_probes_but_refuses_every_connection_loses_home_to_o
 /// down, and stays home through a later report.
 #[test]
 fn a_failed_relay_that_admits_again_is_home_again_when_the_other_goes_down() {
-    let (relay_a, url_a) = spawn_relay_with(admit_unless_shut_out, record_gone);
+    let (relay_a, url_a) = spawn_relay_with(deciding!(admit_unless_shut_out), record_gone);
     let (relay_b, direct_b) = spawn_relay();
     let url_b = slow_proxy(&direct_b);
     let key = public_key(43);
@@ -656,7 +656,7 @@ fn good_token_only(_: &[u8; 32], token: Option<&str>) -> bool {
 /// home), and the states watch fires all the same.
 #[test]
 fn a_failed_relay_that_connects_again_wakes_the_states_watch_with_no_report_or_home_change() {
-    let (relay_a, url_a) = spawn_relay_with(admit_unless_shut_out, record_gone);
+    let (relay_a, url_a) = spawn_relay_with(deciding!(admit_unless_shut_out), record_gone);
     let (relay_b, direct_b) = spawn_relay();
     let url_b = slow_proxy(&direct_b);
     let key = public_key(44);
@@ -883,7 +883,7 @@ fn holding_relay() -> (*mut c_void, CString, &'static Holding) {
     let holding: &'static Holding = Box::leak(Box::default());
     let (relay, direct) = spawn_relay_access(Access {
         context: holding as *const Holding as *mut c_void,
-        on_connect: Some(admit_unless_refusing),
+        on_connect: Some(deciding!(admit_unless_refusing)),
         on_disconnect: None,
         release: None,
     });
@@ -962,7 +962,7 @@ fn dial_naming(
 fn a_dial_naming_a_failed_relay_leaves_another_relays_upgrade_in_flight_alone() {
     let (relay_a, url_a) = spawn_relay_access(Access {
         context: ptr::null_mut(),
-        on_connect: Some(deny),
+        on_connect: Some(deciding!(deny)),
         on_disconnect: None,
         release: None,
     });
@@ -1111,14 +1111,12 @@ fn a_home_redialling_after_an_established_connection_was_lost_names_no_error() {
     unsafe { wi_relay_free(relay) };
 }
 
-/// One admission per runtime thread that blocks until the test releases it (or 5 s), and an
-/// admission count for the clients after them.
+/// The first `park` admissions, left undecided until the test admits them, and an admission
+/// count for the clients after them.
 struct Parking {
     park: usize,
-    arrived: std::sync::atomic::AtomicUsize,
+    parked: Mutex<Vec<usize>>,
     admitted_after: std::sync::atomic::AtomicUsize,
-    released: Mutex<bool>,
-    release: std::sync::Condvar,
 }
 
 unsafe extern "C" fn park_the_first(
@@ -1126,18 +1124,18 @@ unsafe extern "C" fn park_the_first(
     _: *const u8,
     _: u64,
     _: *const c_char,
-) -> bool {
+    admission: *mut c_void,
+) {
     use std::sync::atomic::Ordering;
     let parking = unsafe { &*(context as *const Parking) };
-    if parking.arrived.fetch_add(1, Ordering::SeqCst) < parking.park {
-        let released = parking.released.lock().unwrap();
-        let _ = parking
-            .release
-            .wait_timeout_while(released, Duration::from_secs(5), |released| !*released);
-    } else {
-        parking.admitted_after.fetch_add(1, Ordering::SeqCst);
+    let mut parked = parking.parked.lock().unwrap();
+    if parked.len() < parking.park {
+        parked.push(admission as usize);
+        return;
     }
-    true
+    drop(parked);
+    parking.admitted_after.fetch_add(1, Ordering::SeqCst);
+    unsafe { wi_admission_complete(admission, true) };
 }
 
 /// Admissions still undecided, as many as the runtime has threads, keep no other client from
@@ -1148,10 +1146,8 @@ fn admissions_still_undecided_on_every_runtime_thread_leave_another_client_admit
     let park = std::thread::available_parallelism().map_or(4, |n| n.get());
     let parking: &'static Parking = Box::leak(Box::new(Parking {
         park,
-        arrived: Default::default(),
+        parked: Mutex::new(Vec::new()),
         admitted_after: Default::default(),
-        released: Mutex::new(false),
-        release: Default::default(),
     }));
     let (relay, url) = spawn_relay_access(Access {
         context: parking as *const Parking as *mut c_void,
@@ -1162,11 +1158,13 @@ fn admissions_still_undecided_on_every_runtime_thread_leave_another_client_admit
     let parked: Vec<_> = (0..park).map(|n| bind(100 + n as u8, &url)).collect();
     assert!(
         eventually(Duration::from_secs(3), || parking
-            .arrived
-            .load(Ordering::SeqCst)
+            .parked
+            .lock()
+            .unwrap()
+            .len()
             >= park),
         "{} of {park} admissions arrived",
-        parking.arrived.load(Ordering::SeqCst)
+        parking.parked.lock().unwrap().len()
     );
     let started = Instant::now();
     let late = bind(99, &url);
@@ -1174,11 +1172,18 @@ fn admissions_still_undecided_on_every_runtime_thread_leave_another_client_admit
         parking.admitted_after.load(Ordering::SeqCst) > 0
     });
     let took = started.elapsed();
-    *parking.released.lock().unwrap() = true;
-    parking.release.notify_all();
+    for admission in parking.parked.lock().unwrap().drain(..) {
+        unsafe { wi_admission_complete(admission as *mut c_void, true) };
+    }
     assert!(
         admitted && took < Duration::from_secs(2),
         "the client after {park} undecided admissions waited {took:?}"
+    );
+    assert!(
+        eventually(Duration::from_secs(3), || parked
+            .iter()
+            .all(|endpoint| connected_home(*endpoint).is_some())),
+        "an admission decided late did not admit its client"
     );
     close(late);
     parked.into_iter().for_each(close);

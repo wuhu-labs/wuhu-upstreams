@@ -12,15 +12,22 @@ use iroh_relay::server::{
     Access, AccessControl, CertConfig, ClientRequest, ConnectionId, RelayConfig, RelayService,
     Server, ServerConfig, TlsConfig,
 };
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, oneshot};
 
 use crate::op::{Outcome, RunOnce, detach, guard, handle, key, spawn, text, wi_callback};
+
+type OnConnect =
+    unsafe extern "C" fn(*mut c_void, *const u8, u64, *const c_char, *mut wi_admission);
+
+/// One client's admission, which the caller decides with `wi_admission_complete`.
+#[allow(non_camel_case_types)]
+pub struct wi_admission(oneshot::Sender<bool>);
 
 #[repr(C)]
 #[allow(non_camel_case_types)]
 pub struct wi_relay_access {
     context: *mut c_void,
-    on_connect: Option<unsafe extern "C" fn(*mut c_void, *const u8, u64, *const c_char) -> bool>,
+    on_connect: Option<OnConnect>,
     on_disconnect: Option<unsafe extern "C" fn(*mut c_void, *const u8, u64)>,
     release: Option<unsafe extern "C" fn(*mut c_void)>,
 }
@@ -28,8 +35,7 @@ pub struct wi_relay_access {
 #[derive(Debug)]
 struct CallerAccess {
     context: usize,
-    #[allow(clippy::type_complexity)]
-    on_connect: Option<unsafe extern "C" fn(*mut c_void, *const u8, u64, *const c_char) -> bool>,
+    on_connect: Option<OnConnect>,
     on_disconnect: Option<unsafe extern "C" fn(*mut c_void, *const u8, u64)>,
     release: Option<unsafe extern "C" fn(*mut c_void)>,
 }
@@ -60,10 +66,20 @@ impl AccessControl for CallerAccess {
             .auth_token()
             .and_then(|token| CString::new(token).ok());
         let token = token.as_ref().map_or(ptr::null(), |token| token.as_ptr());
-        if unsafe { on_connect(self.context as *mut c_void, key.as_ptr(), number, token) } {
-            Access::Allow
-        } else {
-            Access::Deny { reason: None }
+        let (decided, decision) = oneshot::channel();
+        let admission = Box::into_raw(Box::new(wi_admission(decided)));
+        unsafe {
+            on_connect(
+                self.context as *mut c_void,
+                key.as_ptr(),
+                number,
+                token,
+                admission,
+            )
+        };
+        match decision.await {
+            Ok(true) => Access::Allow,
+            _ => Access::Deny { reason: None },
         }
     }
 
@@ -186,6 +202,14 @@ pub unsafe extern "C" fn wi_relay_spawn(
             }
             Err(e) => Outcome::error(e),
         }
+    })
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn wi_admission_complete(admission: *mut wi_admission, admit: bool) {
+    guard((), || {
+        let admission = unsafe { Box::from_raw(admission) };
+        let _ = admission.0.send(admit);
     })
 }
 
