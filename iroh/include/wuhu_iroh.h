@@ -316,10 +316,10 @@ typedef struct wi_admission wi_admission;
  * NUL-terminated and valid during the call, or NULL. on_disconnect runs exactly once for each
  * admitted connection when it ends. `connection` is unique per process. Both may run concurrently
  * on runtime threads. on_abandon, which may be NULL, runs at most once for a connection whose
- * decision the relay stopped waiting for: its establishment deadline passed or the relay shut
- * down. The caller stops deciding and, unless it already did, completes the admission at once;
- * the decision is ignored. release(context) runs once, after the last callback, when the relay is
- * gone. */
+ * decision the relay stopped waiting for: its establishment deadline (30 s from the upgrade)
+ * passed, or a hub shut down or saw the session close. The caller stops deciding and, unless it
+ * already did, completes the admission at once; the decision is ignored. release(context) runs
+ * once, after the last callback, when the relay is gone. */
 typedef struct wi_relay_access {
   void *context;
   void (*on_connect)(void *context, const uint8_t public_key[32], uint64_t connection,
@@ -391,7 +391,9 @@ wi_hub *wi_hub_new(wi_relay_access access);
  * x-iroh-relay-client-auth-v1 header value; the hub sees no TLS session, so it never verifies and
  * the handshake falls back to its challenge, one round trip more. `authorization` (the
  * Authorization header value) and `query` (the request URI's query, no '?') give on_connect its
- * auth_token. Each may be NULL. The session is the caller's to free. */
+ * auth_token. Each may be NULL. A session that has not finished the handshake and admission 30 s
+ * after this call ends WI_HUB_FAILED, as the embedded relay's establishment deadline. The session
+ * is the caller's to free. */
 wi_hub_session *wi_hub_accept(const wi_hub *hub, uint32_t version, const char *client_auth,
                               const char *authorization, const char *query);
 
