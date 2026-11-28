@@ -68,6 +68,21 @@ fn connection_number(id: ConnectionId) -> u64 {
         .expect("ConnectionId displays its number")
 }
 
+/// A decision `on_connect` still waits for, abandoned if the wait is dropped before it arrives.
+struct Waiting<'a> {
+    access: &'a CallerAccess,
+    number: u64,
+    decided: bool,
+}
+
+impl Drop for Waiting<'_> {
+    fn drop(&mut self) {
+        if let (false, Some(on_abandon)) = (self.decided, self.access.on_abandon) {
+            unsafe { on_abandon(self.access.context as *mut c_void, self.number) };
+        }
+    }
+}
+
 impl AccessControl for CallerAccess {
     async fn on_connect(&self, request: &ClientRequest) -> Access {
         let Some(on_connect) = self.on_connect else {
@@ -82,6 +97,11 @@ impl AccessControl for CallerAccess {
         let token = token.as_ref().map_or(ptr::null(), |token| token.as_ptr());
         let (decided, decision) = oneshot::channel();
         let admission = Box::into_raw(Box::new(wi_admission(decided)));
+        let mut waiting = Waiting {
+            access: self,
+            number,
+            decided: false,
+        };
         unsafe {
             on_connect(
                 self.context as *mut c_void,
@@ -91,7 +111,9 @@ impl AccessControl for CallerAccess {
                 admission,
             )
         };
-        match decision.await {
+        let admit = decision.await;
+        waiting.decided = true;
+        match admit {
             Ok(true) => Access::Allow,
             _ => Access::Deny { reason: None },
         }

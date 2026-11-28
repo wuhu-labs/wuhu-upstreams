@@ -270,10 +270,14 @@ async fn serve(
 ) {
     let closed = io.session.closed.clone();
     let shutdown = hub.shutdown.clone();
+    let deadline = *lock(&hub.establish_timeout);
     let admitted = tokio::select! {
         admitted = admit(&hub, &mut io, version, client_auth, request) => admitted,
         () = closed.cancelled() => Err(Ending::ClientClosed),
         () = shutdown.cancelled() => Err(Ending::Shutdown),
+        () = tokio::time::sleep(deadline) => Err(Ending::Failed(format!(
+            "the client finished no relay handshake and admission within {deadline:?}"
+        ))),
     };
     let guard = match admitted {
         Ok(guard) => guard,
