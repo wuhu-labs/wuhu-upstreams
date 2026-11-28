@@ -4,17 +4,24 @@ version = "0.1.0"
 edition = "2024"
 
 [dependencies]
-futures-util = "0.3.34"
+bytes = "1.12.2"
+futures-util = { version = "0.3.34", features = ["sink"] }
+http = "1.5.0"
 iroh = { version = "=1.5.0", features = ["unstable-net-report"] }
 iroh-relay = { version = "=1.5.0", features = ["server"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
 tokio = { version = "1.54.1", features = ["rt-multi-thread", "sync", "macros", "time"] }
+tokio-util = "0.7.20"
 tracing = "0.1.44"
 tracing-subscriber = { version = "0.3.23", default-features = false, features = ["fmt", "env-filter", "ansi"] }
 
 [dev-dependencies]
+data-encoding = "2.11.1"
 libc = "0.2.191"
 rcgen = "0.14.10"
+sha1_smol = "1.0.1"
+tokio = { version = "1.54.1", features = ["net", "io-util"] }
+tokio-websockets = { version = "0.13.3", features = ["server"] }
 # The crate's own tests see its test hooks; the archives build without them.
 wuhu_iroh = { path = ".", features = ["test-hooks"] }
 
