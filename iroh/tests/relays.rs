@@ -1110,3 +1110,78 @@ fn a_home_redialling_after_an_established_connection_was_lost_names_no_error() {
     close(endpoint);
     unsafe { wi_relay_free(relay) };
 }
+
+/// One admission per runtime thread that blocks until the test releases it (or 5 s), and an
+/// admission count for the clients after them.
+struct Parking {
+    park: usize,
+    arrived: std::sync::atomic::AtomicUsize,
+    admitted_after: std::sync::atomic::AtomicUsize,
+    released: Mutex<bool>,
+    release: std::sync::Condvar,
+}
+
+unsafe extern "C" fn park_the_first(
+    context: *mut c_void,
+    _: *const u8,
+    _: u64,
+    _: *const c_char,
+) -> bool {
+    use std::sync::atomic::Ordering;
+    let parking = unsafe { &*(context as *const Parking) };
+    if parking.arrived.fetch_add(1, Ordering::SeqCst) < parking.park {
+        let released = parking.released.lock().unwrap();
+        let _ = parking
+            .release
+            .wait_timeout_while(released, Duration::from_secs(5), |released| !*released);
+    } else {
+        parking.admitted_after.fetch_add(1, Ordering::SeqCst);
+    }
+    true
+}
+
+/// Admissions still undecided, as many as the runtime has threads, keep no other client from
+/// being admitted.
+#[test]
+fn admissions_still_undecided_on_every_runtime_thread_leave_another_client_admitted() {
+    use std::sync::atomic::Ordering;
+    let park = std::thread::available_parallelism().map_or(4, |n| n.get());
+    let parking: &'static Parking = Box::leak(Box::new(Parking {
+        park,
+        arrived: Default::default(),
+        admitted_after: Default::default(),
+        released: Mutex::new(false),
+        release: Default::default(),
+    }));
+    let (relay, url) = spawn_relay_access(Access {
+        context: parking as *const Parking as *mut c_void,
+        on_connect: Some(park_the_first),
+        on_disconnect: None,
+        release: None,
+    });
+    let parked: Vec<_> = (0..park).map(|n| bind(100 + n as u8, &url)).collect();
+    assert!(
+        eventually(Duration::from_secs(3), || parking
+            .arrived
+            .load(Ordering::SeqCst)
+            >= park),
+        "{} of {park} admissions arrived",
+        parking.arrived.load(Ordering::SeqCst)
+    );
+    let started = Instant::now();
+    let late = bind(99, &url);
+    let admitted = eventually(Duration::from_secs(2), || {
+        parking.admitted_after.load(Ordering::SeqCst) > 0
+    });
+    let took = started.elapsed();
+    *parking.released.lock().unwrap() = true;
+    parking.release.notify_all();
+    assert!(
+        admitted && took < Duration::from_secs(2),
+        "the client after {park} undecided admissions waited {took:?}"
+    );
+    close(late);
+    parked.into_iter().for_each(close);
+    shut_down(relay);
+    unsafe { wi_relay_free(relay) };
+}
