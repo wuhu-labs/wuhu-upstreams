@@ -956,8 +956,9 @@ fn dial_naming(
     (operation, done)
 }
 
-/// The endpoint is home on B and redials B after B dropped it; B holds that upgrade 2 s. A dial
-/// naming failed A meanwhile retries A only: B's upgrade in flight completes, the only one sent.
+/// The endpoint is home on B, established there, and redials B after B dropped it; B holds that
+/// upgrade 2 s. A dial naming failed A meanwhile retries A only: B's upgrade in flight completes,
+/// the only one sent.
 #[test]
 fn a_dial_naming_a_failed_relay_leaves_another_relays_upgrade_in_flight_alone() {
     let (relay_a, url_a) = spawn_relay_access(Access {
@@ -976,6 +977,14 @@ fn a_dial_naming_a_failed_relay_leaves_another_relays_upgrade_in_flight_alone() 
         relays(endpoint)
     );
     assert_eq!(state_of(endpoint, &url_a).kind, FAILED);
+    // Dropped before its first pong, B's connection would be a failed upgrade: B recorded, and
+    // home on A, the relay preferred longest ago of the two recorded.
+    assert!(
+        eventually(Duration::from_secs(3), || unsafe {
+            wuhu_iroh::pongs_sent(relay_b)
+        } > 0),
+        "B never answered the endpoint's first ping"
+    );
 
     Holding::set(&holding.hold, true);
     let before = holding.upgrades();

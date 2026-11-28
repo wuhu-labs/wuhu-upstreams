@@ -16,3 +16,8 @@ pub use endpoint::net_reports;
 /// Reads and writes no relay entry.
 #[cfg(feature = "test-hooks")]
 pub use endpoint::run_net_report;
+
+/// For the crate's own tests (the `test-hooks` feature): how many pongs `relay` (a `wi_relay`)
+/// has sent its clients. A client's relay connection is established at its first pong.
+#[cfg(feature = "test-hooks")]
+pub use relay::pongs_sent;
