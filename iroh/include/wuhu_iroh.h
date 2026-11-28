@@ -418,7 +418,7 @@ uint64_t wi_hub_session_ended(const wi_hub_session *session, wi_callback callbac
 void wi_hub_session_free(wi_hub_session *session);
 
 /* Ends every admitted session of `public_key` WI_HUB_DISCONNECTED; false when it had none. A
- * session still in its handshake is left alone. */
+ * session still in its handshake, or admitted after the call, is left alone. */
 bool wi_hub_disconnect(const wi_hub *hub, const uint8_t public_key[32]);
 
 /* Ends every session WI_HUB_SHUTDOWN, those still in their handshake or admission included, and

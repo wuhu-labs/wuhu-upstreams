@@ -479,16 +479,21 @@ pub unsafe extern "C" fn wi_hub_disconnect(hub: *const wi_hub, public_key: *cons
         let Ok(key) = PublicKey::from_bytes(&key) else {
             return false;
         };
+        // A session's key is set under this lock as it registers, so the sessions ended here are
+        // exactly the ones marked: one admitted after it keeps running.
+        let mut found = false;
         for (client, session) in lock(&hub.0.registry).sessions.values() {
             if *client == Some(key) {
                 session.mark(Ending::Disconnected);
+                session.closed.cancel();
+                found = true;
             }
         }
         #[cfg(feature = "test-hooks")]
         if let Some(hook) = lock(&hub.0.while_disconnecting).take() {
             hook();
         }
-        hub.0.clients.disconnect(key, None)
+        found
     })
 }
 
