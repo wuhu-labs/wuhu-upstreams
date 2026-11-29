@@ -39,7 +39,23 @@ pub struct wi_endpoint {
 struct TokenHooks {
     while_setting: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
     retries: std::sync::atomic::AtomicUsize,
-    arrived: std::sync::atomic::AtomicUsize,
+    contended: std::sync::atomic::AtomicUsize,
+}
+
+#[cfg(feature = "test-hooks")]
+impl TokenHooks {
+    /// Locks `replacing` as the release build does, counting a call that finds another holding it.
+    fn lock<'a>(&self, replacing: &'a Mutex<()>) -> std::sync::MutexGuard<'a, ()> {
+        match replacing.try_lock() {
+            Ok(held) => held,
+            Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+            Err(std::sync::TryLockError::WouldBlock) => {
+                self.contended
+                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                replacing.lock().unwrap_or_else(|e| e.into_inner())
+            }
+        }
+    }
 }
 
 /// The endpoint's connections, so that its close goes through each one's `Closer`.
@@ -280,12 +296,11 @@ pub unsafe extern "C" fn wi_endpoint_set_auth_token(
             return Outcome::Closed("endpoint closed".into());
         }
         {
-            #[cfg(feature = "test-hooks")]
-            hooks
-                .arrived
-                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             // One change at a time, so that of two setting one token only the first replaces it.
+            #[cfg(not(feature = "test-hooks"))]
             let _replacing = replacing.lock().unwrap_or_else(|e| e.into_inner());
+            #[cfg(feature = "test-hooks")]
+            let _replacing = hooks.lock(&replacing);
             let Some(installed) = map.get(&relay) else {
                 return Outcome::Error(format!("relay URL {relay} is not in the endpoint's map"));
             };
@@ -866,10 +881,10 @@ pub unsafe fn while_setting_token(endpoint: *const c_void, hook: Arc<dyn Fn() + 
 }
 
 #[cfg(feature = "test-hooks")]
-pub unsafe fn token_setters_arrived(endpoint: *const c_void) -> usize {
+pub unsafe fn token_setters_contended(endpoint: *const c_void) -> usize {
     let this = unsafe { &*(endpoint as *const wi_endpoint) };
     this.token_hooks
-        .arrived
+        .contended
         .load(std::sync::atomic::Ordering::SeqCst)
 }
 

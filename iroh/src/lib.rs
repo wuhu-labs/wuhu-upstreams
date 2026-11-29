@@ -41,9 +41,10 @@ pub use hub::while_refusing;
 
 /// For the crate's own tests (the `test-hooks` feature): `session` (a `wi_hub_session`) runs
 /// `hook` once, on its task, as the relay writes its refusal and before the refusal is queued;
-/// and once its end is published, before the relay's side of it is dropped.
+/// once its end is published, before the relay's side of it is dropped; and once a pull without
+/// waiting found its queue empty, on the caller's thread, before the pull returns.
 #[cfg(feature = "test-hooks")]
-pub use hub::{after_session_ends, as_refusal_writes};
+pub use hub::{after_empty_pull, after_session_ends, as_refusal_writes};
 
 /// For the crate's own tests (the `test-hooks` feature): what a `wi_hub_session` holds and did.
 #[cfg(feature = "test-hooks")]
@@ -51,7 +52,7 @@ pub use hub::{HubSessionProbe, probe_hub_session};
 
 /// For the crate's own tests (the `test-hooks` feature): every later `wi_endpoint_set_auth_token`
 /// of `endpoint` (a `wi_endpoint`) runs `hook` after it read the token installed and before it
-/// decides; how many retries those calls asked of the relay actors; and how many calls reached
-/// the point where they wait for one another.
+/// decides; how many retries those calls asked of the relay actors; and how many calls found
+/// another call between reading the token and replacing it when they came to wait for it.
 #[cfg(feature = "test-hooks")]
-pub use endpoint::{token_retries, token_setters_arrived, while_setting_token};
+pub use endpoint::{token_retries, token_setters_contended, while_setting_token};

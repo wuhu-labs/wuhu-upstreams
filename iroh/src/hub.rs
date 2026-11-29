@@ -140,6 +140,8 @@ struct SessionHooks {
     as_refusal_writes: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     /// Run once the end is published, before the relay's side of the session is dropped.
     after_ending: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    /// Run once by a pull without waiting that found the queue empty, before it returns.
+    after_empty_pull: Mutex<Option<Box<dyn FnOnce() + Send>>>,
 }
 
 #[cfg(feature = "test-hooks")]
@@ -675,7 +677,11 @@ pub unsafe extern "C" fn wi_hub_session_try_pull(session: *const wi_hub_session)
         // pending, where `try_recv` parks the thread until it is.
         match tokio::task::unconstrained(outbound.recv()).now_or_never() {
             Some(Some(outgoing)) => session.hand(pull, outgoing),
-            _ => ptr::null_mut(),
+            _ => {
+                #[cfg(feature = "test-hooks")]
+                run_once(&session.hooks.after_empty_pull);
+                ptr::null_mut()
+            }
         }
     })
 }
@@ -810,6 +816,12 @@ pub unsafe fn as_refusal_writes(session: *const c_void, hook: Box<dyn FnOnce() +
 }
 
 #[cfg(feature = "test-hooks")]
+pub unsafe fn after_empty_pull(session: *const c_void, hook: Box<dyn FnOnce() + Send>) {
+    let session = &unsafe { &*(session as *const wi_hub_session) }.0;
+    *lock(&session.hooks.after_empty_pull) = Some(hook);
+}
+
+#[cfg(feature = "test-hooks")]
 pub unsafe fn after_session_ends(session: *const c_void, hook: Box<dyn FnOnce() + Send>) {
     let session = &unsafe { &*(session as *const wi_hub_session) }.0;
     *lock(&session.hooks.after_ending) = Some(hook);
@@ -827,6 +839,8 @@ pub struct HubSessionProbe {
     pub taken: u64,
     /// Pulls started, without waiting or not.
     pub started: u64,
+    /// Which frame is the refusal, once admission queued it and noted which.
+    pub refusal: Option<u64>,
     /// Frames handed out and not freed yet, live past the session.
     pub frames_out: Arc<std::sync::atomic::AtomicUsize>,
 }
@@ -834,9 +848,9 @@ pub struct HubSessionProbe {
 #[cfg(feature = "test-hooks")]
 pub unsafe fn probe_hub_session(session: *const c_void) -> HubSessionProbe {
     let session = &unsafe { &*(session as *const wi_hub_session) }.0;
-    let (started, taken) = {
+    let (started, taken, refusal) = {
         let pulls = lock(&session.pulls);
-        (pulls.started, pulls.taken)
+        (pulls.started, pulls.taken, pulls.refusal)
     };
     HubSessionProbe {
         waited: session
@@ -848,6 +862,7 @@ pub unsafe fn probe_hub_session(session: *const c_void) -> HubSessionProbe {
         unpulled: session.written.load(Ordering::SeqCst).saturating_sub(taken),
         taken,
         started,
+        refusal,
         frames_out: session.hooks.frames_out.clone(),
     }
 }

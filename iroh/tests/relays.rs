@@ -898,17 +898,21 @@ fn the_installed_token_set_again_leaves_a_failed_relays_backoff_alone() {
 fn two_calls_setting_one_new_token_at_once_retry_once() {
     let (relay, url) = spawn_relay();
     let endpoint = bind_to(79, &[(&url, None)]);
-    // A call that read the token installed waits until the other call reached the lock the first
-    // holds, or, without one, read the token installed too.
+    // A call that read the token installed waits, off its runtime worker so that the other call
+    // still runs, until the other call found it holding the lock or, without one, read the token
+    // installed too.
     let address = endpoint as usize;
+    let reading = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let read = reading.clone();
     let both: std::sync::Arc<dyn Fn() + Send + Sync> = std::sync::Arc::new(move || {
         let endpoint = address as *const c_void;
-        assert!(
-            eventually(Duration::from_secs(5), || unsafe {
-                wuhu_iroh::token_setters_arrived(endpoint)
-            } == 2),
-            "both calls arrived"
-        );
+        read.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        tokio::task::block_in_place(|| {
+            eventually(Duration::from_secs(5), || {
+                (unsafe { wuhu_iroh::token_setters_contended(endpoint) }) == 1
+                    || read.load(std::sync::atomic::Ordering::SeqCst) == 2
+            })
+        });
     });
     unsafe { wuhu_iroh::while_setting_token(endpoint, both) };
     let token = CString::new("new").unwrap();
@@ -923,6 +927,12 @@ fn two_calls_setting_one_new_token_at_once_retry_once() {
         ok(done);
     }
     assert_eq!(unsafe { wuhu_iroh::token_retries(endpoint) }, 1);
+    assert_eq!(
+        unsafe { wuhu_iroh::token_setters_contended(endpoint) },
+        1,
+        "the second call waited for the first"
+    );
+    assert_eq!(reading.load(std::sync::atomic::Ordering::SeqCst), 2);
     close(endpoint);
     unsafe { wi_relay_free(relay) };
 }

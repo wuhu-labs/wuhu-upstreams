@@ -1091,12 +1091,6 @@ fn a_session_that_never_answers_the_challenge_ends_failed_at_the_establishment_d
     unsafe { wuhu_iroh::set_establish_timeout(bridge.hub(), Duration::from_millis(300)) };
     let started = Instant::now();
     let raw = raw_session(&bridge);
-    // The relay's side of the session, its inbound queue included, stays until the late push.
-    let (pushed, late_pushed) = std::sync::mpsc::channel::<()>();
-    let hold = move || {
-        let _ = tokio::task::block_in_place(|| late_pushed.recv_timeout(Duration::from_secs(5)));
-    };
-    unsafe { wuhu_iroh::after_session_ends(raw as *const c_void, Box::new(hold)) };
     assert!(
         !challenge(raw).bytes().is_empty(),
         "the relay sent its challenge"
@@ -1109,11 +1103,57 @@ fn a_session_that_never_answers_the_challenge_ends_failed_at_the_establishment_d
     assert_eq!(ended.code, FAILED, "{ended:?}");
     assert!(ended.message.contains("within 300ms"), "{ended:?}");
     assert!(started.elapsed() >= Duration::from_millis(300));
+    unsafe { wi_hub_session_free(raw as *mut c_void) };
+}
+
+/// The end is published only once no push can be taken any more: a push the caller starts once it
+/// sees the end is refused, even while the relay's side of the session still stands.
+#[test]
+fn a_push_once_the_end_is_published_is_refused_while_the_relay_side_still_stands() {
+    let bridge = Bridge::new();
+    let raw = raw_session(&bridge);
+    assert!(
+        !challenge(raw).bytes().is_empty(),
+        "the relay sent its challenge"
+    );
+    // Armed before the shutdown, an ending that cancels no push: the relay's side, its inbound
+    // queue included, stays until the test lets it go.
+    let (entered, parked) = std::sync::mpsc::channel::<()>();
+    let (release, released) = std::sync::mpsc::channel::<()>();
+    let gone = Arc::new(AtomicBool::new(false));
+    let left = gone.clone();
+    let hold = move || {
+        let _ = entered.send(());
+        let _ = tokio::task::block_in_place(|| released.recv_timeout(Duration::from_secs(30)));
+        left.store(true, Ordering::SeqCst);
+    };
+    unsafe { wuhu_iroh::after_session_ends(raw as *const c_void, Box::new(hold)) };
+    let _shut = call(|cb, cx| unsafe { wi_hub_shutdown(bridge.hub(), cb, cx) });
+    let ended = call(|cb, cx| unsafe { wi_hub_session_ended(raw as *const c_void, cb, cx) });
+    let ended = ended
+        .recv_timeout(Duration::from_secs(5))
+        .expect("the session ended at the shutdown");
+    assert_eq!(ended.status, CLOSED, "{ended:?}");
+    assert_eq!(ended.code, SHUTDOWN, "{ended:?}");
+    parked
+        .recv_timeout(Duration::from_secs(5))
+        .expect("the relay's side is held once the end is published");
     assert!(
         !try_push(raw, b"late"),
         "a session that ended takes no frame without waiting"
     );
-    let _ = pushed.send(());
+    let pushed = call(|cb, cx| unsafe {
+        wi_hub_session_push(raw as *const c_void, b"late".as_ptr(), 4, cb, cx)
+    })
+    .recv_timeout(Duration::from_secs(2))
+    .expect("a push once the end is published answers at once");
+    assert_eq!(pushed.status, CLOSED, "{pushed:?}");
+    assert!(
+        !gone.load(Ordering::SeqCst),
+        "the relay's side stood through the pushes"
+    );
+    let _ = release.send(());
+    assert!(eventually(Duration::from_secs(5), || gone.load(Ordering::SeqCst)));
     unsafe { wi_hub_session_free(raw as *mut c_void) };
 }
 
@@ -1579,7 +1619,7 @@ fn a_refusal_ends_refused_once_the_caller_pulls_again_after_the_pull_that_took_i
 }
 
 #[test]
-fn a_pull_that_found_nothing_as_the_refusal_was_written_acknowledges_no_refusal() {
+fn a_pull_that_found_nothing_before_the_refusal_was_queued_acknowledges_no_refusal() {
     let bridge = Bridge::new();
     bridge.admission.refused.lock().unwrap().push(key_of(80));
     *bridge.admission.holding.lock().unwrap() = true;
@@ -1597,23 +1637,39 @@ fn a_pull_that_found_nothing_as_the_refusal_was_written_acknowledges_no_refusal(
         "admission waits"
     );
     let session = bridge.session(0);
-    assert_eq!(
-        session.took.load(Ordering::SeqCst),
-        1,
+    assert!(
+        eventually(Duration::from_secs(5), || session
+            .took
+            .load(Ordering::SeqCst)
+            == 1),
         "the challenge went out"
     );
-    let (hooked, ran) = std::sync::mpsc::channel();
-    let pulled = session.clone();
-    let hook = move || {
-        // The session is refusing and the queue is empty: the refusal is not in it yet.
-        let _ = hooked.send(try_pull(pulled.session).is_none());
+    // The pull finds the queue empty and, before it returns, waits until admission has queued
+    // the refusal and noted which frame it is; admission writes it only once the pull found
+    // nothing. Neither hook owns the session, so one that never runs keeps nothing alive.
+    let (entered, empty) = std::sync::mpsc::channel::<()>();
+    let weak = Arc::downgrade(&session);
+    let after_empty = move || {
+        let _ = entered.send(());
+        eventually(Duration::from_secs(5), || {
+            weak.upgrade()
+                .is_none_or(|session| session.probe().refusal.is_some())
+        });
     };
-    unsafe { wuhu_iroh::as_refusal_writes(session.session as *const c_void, Box::new(hook)) };
+    unsafe { wuhu_iroh::after_empty_pull(session.session as *const c_void, Box::new(after_empty)) };
+    let as_written = move || {
+        // On the session's task: off its worker, whose tasks it would otherwise hold up.
+        let _ = tokio::task::block_in_place(|| empty.recv_timeout(Duration::from_secs(5)));
+    };
+    unsafe { wuhu_iroh::as_refusal_writes(session.session as *const c_void, Box::new(as_written)) };
+    let raw = session.session;
+    let pulling = std::thread::spawn(move || try_pull(raw).is_none());
     let (_, admission) = bridge.admission.held.lock().unwrap().remove(0);
     unsafe { wi_admission_complete(admission as *mut c_void, false) };
+    assert!(pulling.join().unwrap(), "the pull found nothing");
     assert!(
-        ran.recv_timeout(Duration::from_secs(5)).unwrap(),
-        "a pull as the refusal was written found nothing"
+        session.probe().refusal.is_some(),
+        "the refusal was queued while the pull was on its way out"
     );
     assert!(
         eventually(Duration::from_secs(4), || session.ending().is_some()),
