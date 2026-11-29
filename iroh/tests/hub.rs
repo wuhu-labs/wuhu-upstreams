@@ -413,16 +413,7 @@ impl Bridge {
 
     /// The `index`th session the acceptor handed to the hub, once there is one.
     fn session(&self, index: usize) -> Arc<Accepted> {
-        assert!(
-            eventually(Duration::from_secs(5), || self
-                .accepted
-                .lock()
-                .unwrap()
-                .len()
-                > index),
-            "session {index} accepted"
-        );
-        self.accepted.lock().unwrap()[index].clone()
+        accepted_session(&self.accepted, index)
     }
 
     fn sessions(&self) -> usize {
@@ -470,6 +461,16 @@ async fn connect(url: &CString, seed: u8) -> Option<Client> {
         .connect()
         .await
         .ok()
+}
+
+/// Session `index` of `accepted`, once accepted.
+fn accepted_session(accepted: &Mutex<Vec<Arc<Accepted>>>, index: usize) -> Arc<Accepted> {
+    assert!(
+        eventually(Duration::from_secs(5), || accepted.lock().unwrap().len()
+            > index),
+        "session {index} accepted"
+    );
+    accepted.lock().unwrap()[index].clone()
 }
 
 impl Drop for Bridge {
@@ -1446,12 +1447,10 @@ fn a_refusal_taken_by_a_pull_begun_after_it_was_queued_ends_failed_while_its_wri
     bridge.admission.refused.lock().unwrap().push(key_of(77));
     // The acceptor takes the challenge, then nothing until the refusal is queued.
     bridge.budget.store(1, Ordering::SeqCst);
-    let address = &bridge as *const Bridge as usize;
+    let accepted = bridge.accepted.clone();
     let (hooked, ran) = std::sync::mpsc::channel();
     let hook = move || {
-        // The test thread waits on `ran` before the bridge drops.
-        let bridge = unsafe { &*(address as *const Bridge) };
-        let session = bridge.session(0);
+        let session = accepted_session(&accepted, 0);
         session.writing.send_replace(false);
         session.allow(1);
         // Off the hub's worker, whose tasks the session's task would otherwise hold up.
@@ -1461,7 +1460,7 @@ fn a_refusal_taken_by_a_pull_begun_after_it_was_queued_ends_failed_while_its_wri
                     && session.refusals.load(Ordering::SeqCst) == 1
             })
         });
-        hooked.send(took).unwrap();
+        let _ = hooked.send(took);
     };
     unsafe { wuhu_iroh::while_refusing(bridge.hub(), Box::new(hook)) };
     let client = bridge.refused_client(77);
@@ -1490,12 +1489,10 @@ fn a_refusal_ends_refused_once_the_caller_pulls_again_after_the_pull_that_took_i
     bridge.admission.refused.lock().unwrap().push(key_of(78));
     // The acceptor takes the challenge, then nothing until the refusal is queued.
     bridge.budget.store(1, Ordering::SeqCst);
-    let address = &bridge as *const Bridge as usize;
+    let accepted = bridge.accepted.clone();
     let (hooked, ran) = std::sync::mpsc::channel();
     let hook = move || {
-        // The test thread waits on `ran` before the bridge drops.
-        let bridge = unsafe { &*(address as *const Bridge) };
-        let session = bridge.session(0);
+        let session = accepted_session(&accepted, 0);
         // Queued but not yet noted as the refusal, it is taken by a pull begun after, written, and
         // the acceptor pulls again; the client's close that follows waits.
         session.reading.send_replace(false);
@@ -1506,7 +1503,7 @@ fn a_refusal_ends_refused_once_the_caller_pulls_again_after_the_pull_that_took_i
                 session.pulled_after_refusal.load(Ordering::SeqCst)
             })
         });
-        hooked.send(again).unwrap();
+        let _ = hooked.send(again);
     };
     unsafe { wuhu_iroh::while_refusing(bridge.hub(), Box::new(hook)) };
     let client = bridge.refused_client(78);

@@ -464,10 +464,13 @@ void wi_bytes_free(wi_bytes *bytes);
  * takes no frame. */
 uint64_t wi_hub_session_pull(const wi_hub_session *session, wi_callback callback, void *context);
 
-/* wi_hub_session_pull without waiting, never blocking the calling thread: the next frame, or
- * NULL, and then wi_hub_session_pull waits for it or says the session finished. NULL whenever the
- * session was closed, frames queued or not; otherwise a frame the relay wrote may still be NULL
- * for a moment, until wi_hub_session_pull has it. */
+/* wi_hub_session_pull without waiting: the next frame, or NULL, and then wi_hub_session_pull
+ * waits for it or says the session finished. It waits neither for a frame nor for one the relay
+ * is still queueing, and takes only locks held for a few instructions: the session's count of
+ * pulls, which pulls and admission update and hold across nothing else, and, to give back the
+ * slot of the frame it takes, the queue's list of writers waiting for room. NULL whenever the session was
+ * closed, frames queued or not; otherwise a frame the relay wrote may still be NULL for a moment,
+ * until wi_hub_session_pull has it. */
 wi_bytes *wi_hub_session_try_pull(const wi_hub_session *session);
 
 /* The client's socket is closed both ways: the session ends WI_HUB_CLIENT_CLOSED unless it ended

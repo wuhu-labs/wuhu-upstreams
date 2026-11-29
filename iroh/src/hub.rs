@@ -119,6 +119,7 @@ struct Session {
     stalled: AtomicBool,
     /// Frames the relay wrote into `outbound`.
     written: AtomicU64,
+    /// Held only to read and update its counts.
     pulls: Mutex<Pulls>,
     /// Notified once `Pulls::refusal_out`.
     refusal_out: Notify,
@@ -144,12 +145,15 @@ impl Session {
 
     /// A pull starts: its number. It acknowledges a refusal that went out.
     fn pull_starts(&self) -> u64 {
-        let mut pulls = lock(&self.pulls);
-        pulls.started += 1;
-        if pulls.refusal_out() {
+        let (pull, out) = {
+            let mut pulls = lock(&self.pulls);
+            pulls.started += 1;
+            (pulls.started, pulls.refusal_out())
+        };
+        if out {
             self.refusal_out.notify_one();
         }
-        pulls.started
+        pull
     }
 
     /// Pull `by` takes `outgoing` from the queue and hands it to the caller.
@@ -171,9 +175,12 @@ impl Session {
     /// Admission queued the refusal as frame `n`. Its pull may have been taken already, and the
     /// caller may have pulled again since.
     fn refusal_queued(&self, n: u64) {
-        let mut pulls = lock(&self.pulls);
-        pulls.refusal = Some(n);
-        if pulls.refusal_out() {
+        let out = {
+            let mut pulls = lock(&self.pulls);
+            pulls.refusal = Some(n);
+            pulls.refusal_out()
+        };
+        if out {
             self.refusal_out.notify_one();
         }
     }
