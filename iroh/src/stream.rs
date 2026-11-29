@@ -39,6 +39,9 @@ struct SendState {
     /// Our own reset's code, set under `stream`'s lock right after noq took it: noq ends a stop
     /// watcher on a local reset as it does on an acknowledged finish, without the code.
     reset: watch::Sender<Option<u64>>,
+    /// How many times a write found the stream unable to take more.
+    #[cfg(feature = "test-hooks")]
+    parked: AtomicUsize,
 }
 
 impl SendState {
@@ -58,6 +61,8 @@ impl SendHandle {
             }),
             writer: Mutex::new(()),
             writes: AtomicUsize::new(0),
+            #[cfg(feature = "test-hooks")]
+            parked: AtomicUsize::new(0),
             reset: watch::Sender::new(None),
         }))
     }
@@ -128,7 +133,11 @@ pub unsafe extern "C" fn wi_send_write(
                 match Pin::new(&mut send.stream).poll_write(cx, &bytes[written..]) {
                     Poll::Ready(Ok(count)) => written += count,
                     Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
-                    Poll::Pending => return Poll::Pending,
+                    Poll::Pending => {
+                        #[cfg(feature = "test-hooks")]
+                        state.parked.fetch_add(1, Ordering::SeqCst);
+                        return Poll::Pending;
+                    }
                 }
             }
             Poll::Ready(Ok(()))
@@ -257,4 +266,12 @@ pub unsafe extern "C" fn wi_recv_stop(recv: *const wi_recv, code: u64) {
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn wi_recv_free(recv: *mut wi_recv) {
     guard((), || drop(unsafe { Box::from_raw(recv) }))
+}
+
+#[cfg(feature = "test-hooks")]
+pub unsafe fn parked_writes(send: *const c_void) -> usize {
+    unsafe { &*(send as *const wi_send) }
+        .0
+        .parked
+        .load(Ordering::SeqCst)
 }

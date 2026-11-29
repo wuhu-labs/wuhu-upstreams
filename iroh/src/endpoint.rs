@@ -878,6 +878,12 @@ pub unsafe extern "C" fn wi_connection_free(connection: *mut wi_connection) {
 }
 
 #[cfg(feature = "test-hooks")]
+pub unsafe fn bidi_credit_frames_received(connection: *const c_void) -> u64 {
+    let this = unsafe { &*(connection as *const wi_connection) };
+    this.0.connection.stats().frame_rx.max_streams_bidi
+}
+
+#[cfg(feature = "test-hooks")]
 pub unsafe fn while_setting_token(endpoint: *const c_void, hook: Arc<dyn Fn() + Send + Sync>) {
     let this = unsafe { &*(endpoint as *const wi_endpoint) };
     *this.token_hooks.while_setting.lock().unwrap() = Some(hook);

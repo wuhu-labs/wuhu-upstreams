@@ -148,7 +148,10 @@ struct SessionHooks {
 
 #[cfg(feature = "test-hooks")]
 fn run_once(hook: &Mutex<Option<Box<dyn FnOnce() + Send>>>) {
-    if let Some(hook) = lock(hook).take() {
+    // Taken in its own statement: the slot's lock is released before the hook runs, so a hook
+    // that arms the slot again does not deadlock.
+    let hook = lock(hook).take();
+    if let Some(hook) = hook {
         hook();
     }
 }
@@ -256,6 +259,9 @@ struct Hub {
     establish_timeout: Mutex<Duration>,
     #[cfg(feature = "test-hooks")]
     while_disconnecting: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    /// The relay's write timeout for later sessions, iroh-relay's 2 s when `None`.
+    #[cfg(feature = "test-hooks")]
+    write_timeout: Mutex<Option<Duration>>,
     #[cfg(feature = "test-hooks")]
     while_refusing: Mutex<Option<Box<dyn FnOnce() + Send>>>,
 }
@@ -461,8 +467,11 @@ async fn serve(
         *key = Some(guard.endpoint_id());
     }
     let stream = RelayedStream::new(io, hub.key_cache.clone());
-    hub.clients
-        .register(Config::new(guard, stream, version), hub.metrics.clone());
+    #[allow(unused_mut)]
+    let mut config = Config::new(guard, stream, version);
+    #[cfg(feature = "test-hooks")]
+    hub.configure(&mut config);
+    hub.clients.register(config, hub.metrics.clone());
 }
 
 #[allow(non_camel_case_types)]
@@ -486,6 +495,8 @@ pub unsafe extern "C" fn wi_hub_new(access: wi_relay_access) -> *mut wi_hub {
             establish_timeout: Mutex::new(ESTABLISH_TIMEOUT),
             #[cfg(feature = "test-hooks")]
             while_disconnecting: Mutex::new(None),
+            #[cfg(feature = "test-hooks")]
+            write_timeout: Mutex::new(None),
             #[cfg(feature = "test-hooks")]
             while_refusing: Mutex::new(None),
         }))))
@@ -799,6 +810,21 @@ pub unsafe extern "C" fn wi_hub_free(hub: *mut wi_hub) {
 pub unsafe fn while_disconnecting(hub: *const c_void, hook: Box<dyn FnOnce() + Send>) {
     let hub = unsafe { &*(hub as *const wi_hub) };
     *lock(&hub.0.while_disconnecting) = Some(hook);
+}
+
+#[cfg(feature = "test-hooks")]
+impl Hub {
+    fn configure<S>(&self, config: &mut Config<S>) {
+        if let Some(timeout) = *lock(&self.write_timeout) {
+            config.write_timeout = timeout;
+        }
+    }
+}
+
+#[cfg(feature = "test-hooks")]
+pub unsafe fn set_write_timeout(hub: *const c_void, timeout: Duration) {
+    let hub = unsafe { &*(hub as *const wi_hub) };
+    *lock(&hub.0.write_timeout) = Some(timeout);
 }
 
 #[cfg(feature = "test-hooks")]
