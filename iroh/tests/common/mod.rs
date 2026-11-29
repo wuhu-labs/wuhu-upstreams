@@ -180,6 +180,17 @@ unsafe extern "C" {
         callback: Callback,
         context: *mut c_void,
     ) -> u64;
+    pub fn wi_endpoint_bind_with(
+        secret: *const u8,
+        relays: *const RelayEntry,
+        relay_count: usize,
+        relay_only: bool,
+        alpn: *const u8,
+        alpn_len: usize,
+        options: *const EndpointOptions,
+        callback: Callback,
+        context: *mut c_void,
+    ) -> u64;
     pub fn wi_endpoint_key(endpoint: *const c_void, out: *mut u8);
     pub fn wi_secret_key_public(secret: *const u8, out: *mut u8);
     pub fn wi_endpoint_connect(
@@ -365,6 +376,29 @@ pub fn bind(seed: u8, url: &CString) -> *mut c_void {
 
 /// A relay-only endpoint over `relays`, each with its token or none.
 pub fn bind_to(seed: u8, relays: &[(&CString, Option<&CString>)]) -> *mut c_void {
+    ok(bind_call(seed, relays, Bind::Plain)).handles[0] as *mut c_void
+}
+
+#[repr(C)]
+pub struct EndpointOptions {
+    pub max_bidi_streams: u32,
+    pub receive_window: u64,
+}
+
+/// How an endpoint is bound: wi_endpoint_bind, or wi_endpoint_bind_with NULL or options.
+#[derive(Clone, Copy)]
+pub enum Bind<'a> {
+    Plain,
+    Null,
+    With(&'a EndpointOptions),
+}
+
+/// Binds as `bind_to`, as `how` says.
+pub fn bind_call(
+    seed: u8,
+    relays: &[(&CString, Option<&CString>)],
+    how: Bind,
+) -> mpsc::Receiver<Done> {
     let secret = [seed; 32];
     let alpn = b"wuhu/test/0";
     let entries: Vec<RelayEntry> = relays
@@ -374,19 +408,36 @@ pub fn bind_to(seed: u8, relays: &[(&CString, Option<&CString>)]) -> *mut c_void
             auth_token: token.map_or(ptr::null(), |token| token.as_ptr()),
         })
         .collect();
-    ok(call(|cb, cx| unsafe {
-        wi_endpoint_bind(
-            secret.as_ptr(),
-            entries.as_ptr(),
-            entries.len(),
-            true,
-            alpn.as_ptr(),
-            alpn.len(),
-            cb,
-            cx,
-        )
-    }))
-    .handles[0] as *mut c_void
+    call(|cb, cx| unsafe {
+        let options = match how {
+            Bind::Plain => None,
+            Bind::Null => Some(ptr::null()),
+            Bind::With(options) => Some(options as *const EndpointOptions),
+        };
+        match options {
+            None => wi_endpoint_bind(
+                secret.as_ptr(),
+                entries.as_ptr(),
+                entries.len(),
+                true,
+                alpn.as_ptr(),
+                alpn.len(),
+                cb,
+                cx,
+            ),
+            Some(options) => wi_endpoint_bind_with(
+                secret.as_ptr(),
+                entries.as_ptr(),
+                entries.len(),
+                true,
+                alpn.as_ptr(),
+                alpn.len(),
+                options,
+                cb,
+                cx,
+            ),
+        }
+    })
 }
 
 /// Dials `key` through `url`.
@@ -486,9 +537,15 @@ pub struct Link {
 
 impl Link {
     pub fn new(seeds: [u8; 2]) -> Self {
+        Self::bound(seeds, [Bind::Plain; 2])
+    }
+
+    /// A link whose server and client bind as `how` says.
+    pub fn bound(seeds: [u8; 2], how: [Bind; 2]) -> Self {
         let (relay, url) = spawn_relay();
-        let server = bind(seeds[0], &url);
-        let client = bind(seeds[1], &url);
+        let [server, client] = [0, 1].map(|end| {
+            ok(bind_call(seeds[end], &[(&url, None)], how[end])).handles[0] as *mut c_void
+        });
         let [outgoing, incoming] = connect([server, client], &url);
         Link {
             relay,

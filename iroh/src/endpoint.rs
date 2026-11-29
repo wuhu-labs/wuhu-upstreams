@@ -14,7 +14,9 @@ use futures_util::StreamExt;
 use iroh::{
     Endpoint, EndpointAddr, PublicKey, RelayConfig, RelayMap, RelayMode, RelayUrl, SecretKey,
     Watcher,
-    endpoint::{Connection, ConnectionError, PortmapperConfig, VarInt, presets},
+    endpoint::{
+        Connection, ConnectionError, PortmapperConfig, QuicTransportConfig, VarInt, presets,
+    },
 };
 
 #[allow(non_camel_case_types)]
@@ -37,6 +39,23 @@ pub struct wi_endpoint {
 struct TokenHooks {
     while_setting: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
     retries: std::sync::atomic::AtomicUsize,
+    contended: std::sync::atomic::AtomicUsize,
+}
+
+#[cfg(feature = "test-hooks")]
+impl TokenHooks {
+    /// Locks `replacing` as the release build does, counting a call that finds another holding it.
+    fn lock<'a>(&self, replacing: &'a Mutex<()>) -> std::sync::MutexGuard<'a, ()> {
+        match replacing.try_lock() {
+            Ok(held) => held,
+            Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+            Err(std::sync::TryLockError::WouldBlock) => {
+                self.contended
+                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                replacing.lock().unwrap_or_else(|e| e.into_inner())
+            }
+        }
+    }
 }
 
 /// The endpoint's connections, so that its close goes through each one's `Closer`.
@@ -113,6 +132,43 @@ fn relay_config(url: RelayUrl, auth_token: Option<String>) -> Arc<RelayConfig> {
     Arc::new(config)
 }
 
+#[repr(C)]
+#[derive(Clone, Copy)]
+#[allow(non_camel_case_types)]
+pub struct wi_endpoint_options {
+    max_bidi_streams: u32,
+    receive_window: u64,
+}
+
+impl wi_endpoint_options {
+    const DEFAULT: Self = Self {
+        max_bidi_streams: 100,
+        receive_window: 0,
+    };
+    const MAX_BIDI_STREAMS: u32 = 4096;
+
+    fn transport(self) -> Result<QuicTransportConfig, String> {
+        if !(1..=Self::MAX_BIDI_STREAMS).contains(&self.max_bidi_streams) {
+            return Err(format!(
+                "max_bidi_streams {} is outside 1...{}",
+                self.max_bidi_streams,
+                Self::MAX_BIDI_STREAMS
+            ));
+        }
+        let receive_window = match self.receive_window {
+            0 => VarInt::MAX,
+            bytes => VarInt::from_u64(bytes)
+                .map_err(|_| format!("receive_window {bytes} is past 2^62 - 1"))?,
+        };
+        Ok(QuicTransportConfig::builder()
+            .max_concurrent_bidi_streams(self.max_bidi_streams.into())
+            // Nothing opens or reads a unidirectional stream, so a peer's would only hold bytes.
+            .max_concurrent_uni_streams(VarInt::from_u32(0))
+            .receive_window(receive_window)
+            .build())
+    }
+}
+
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn wi_endpoint_bind(
     secret_key: *const u8,
@@ -124,6 +180,39 @@ pub unsafe extern "C" fn wi_endpoint_bind(
     callback: wi_callback,
     context: *mut c_void,
 ) -> u64 {
+    unsafe {
+        wi_endpoint_bind_with(
+            secret_key,
+            relays,
+            relay_count,
+            relay_only,
+            alpn,
+            alpn_len,
+            ptr::null(),
+            callback,
+            context,
+        )
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn wi_endpoint_bind_with(
+    secret_key: *const u8,
+    relays: *const wi_relay_entry,
+    relay_count: usize,
+    relay_only: bool,
+    alpn: *const u8,
+    alpn_len: usize,
+    options: *const wi_endpoint_options,
+    callback: wi_callback,
+    context: *mut c_void,
+) -> u64 {
+    let transport = if options.is_null() {
+        wi_endpoint_options::DEFAULT
+    } else {
+        unsafe { *options }
+    }
+    .transport();
     let secret = SecretKey::from_bytes(&unsafe { key(secret_key) });
     let entries: Vec<_> = if relay_count == 0 {
         Vec::new()
@@ -151,13 +240,18 @@ pub unsafe extern "C" fn wi_endpoint_bind(
         if relays.is_empty() {
             return Outcome::Error("no relay".into());
         }
+        let transport = match transport {
+            Ok(transport) => transport,
+            Err(e) => return Outcome::Error(e),
+        };
         // Direct addresses are the bound interfaces' only: with every relay's QUIC address
         // discovery off (`relay_config`), no port mapping either.
         let mut builder = Endpoint::builder(presets::Minimal)
             .secret_key(secret)
             .alpns(vec![alpn.clone()])
             .relay_mode(RelayMode::Custom(relays.clone()))
-            .portmapper_config(PortmapperConfig::Disabled);
+            .portmapper_config(PortmapperConfig::Disabled)
+            .transport_config(transport);
         if relay_only {
             builder = builder.clear_ip_transports();
         }
@@ -203,7 +297,10 @@ pub unsafe extern "C" fn wi_endpoint_set_auth_token(
         }
         {
             // One change at a time, so that of two setting one token only the first replaces it.
+            #[cfg(not(feature = "test-hooks"))]
             let _replacing = replacing.lock().unwrap_or_else(|e| e.into_inner());
+            #[cfg(feature = "test-hooks")]
+            let _replacing = hooks.lock(&replacing);
             let Some(installed) = map.get(&relay) else {
                 return Outcome::Error(format!("relay URL {relay} is not in the endpoint's map"));
             };
@@ -781,6 +878,14 @@ pub unsafe extern "C" fn wi_connection_free(connection: *mut wi_connection) {
 pub unsafe fn while_setting_token(endpoint: *const c_void, hook: Arc<dyn Fn() + Send + Sync>) {
     let this = unsafe { &*(endpoint as *const wi_endpoint) };
     *this.token_hooks.while_setting.lock().unwrap() = Some(hook);
+}
+
+#[cfg(feature = "test-hooks")]
+pub unsafe fn token_setters_contended(endpoint: *const c_void) -> usize {
+    let this = unsafe { &*(endpoint as *const wi_endpoint) };
+    this.token_hooks
+        .contended
+        .load(std::sync::atomic::Ordering::SeqCst)
 }
 
 #[cfg(feature = "test-hooks")]
