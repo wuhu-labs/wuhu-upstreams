@@ -46,6 +46,9 @@ const REFUSAL_HELD: &str =
     "the caller pulled no frame for 2 s after it took the refusal, so it may never have gone out";
 const ENDED: &str =
     "the relay ended the session: a frame it could not read, or no answer to its ping";
+/// Unread frames a session holds each way.
+const INBOUND_FRAMES: usize = 4;
+const OUTBOUND_FRAMES: usize = 4;
 
 #[derive(Clone, Debug)]
 enum Ending {
@@ -156,7 +159,7 @@ impl Hub {
 }
 
 /// One session's side of the relay connection: the frames the caller pushes come out of its
-/// stream, and what the relay writes waits in a one-frame slot until the caller pulls it.
+/// stream, and what the relay writes waits in a bounded queue until the caller pulls it.
 struct HubIo {
     id: u64,
     session: Arc<Session>,
@@ -372,8 +375,8 @@ pub unsafe extern "C" fn wi_hub_accept(
             2 => ProtocolVersion::V2,
             _ => return ptr::null_mut(),
         };
-        let (inbound, inbound_frames) = mpsc::channel(1);
-        let (outbound_frames, outbound) = mpsc::channel(1);
+        let (inbound, inbound_frames) = mpsc::channel(INBOUND_FRAMES);
+        let (outbound_frames, outbound) = mpsc::channel(OUTBOUND_FRAMES);
         let closed = CancellationToken::new();
         let session = Arc::new(Session {
             reason: Mutex::new(None),
@@ -420,6 +423,55 @@ pub unsafe extern "C" fn wi_hub_accept(
     })
 }
 
+/// A frame for the client, the caller's until `wi_bytes_free`.
+#[allow(non_camel_case_types)]
+pub struct wi_bytes(Bytes);
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn wi_bytes_data(bytes: *const wi_bytes, len: *mut usize) -> *const u8 {
+    let bytes = &unsafe { &*bytes }.0;
+    unsafe { *len = bytes.len() };
+    bytes.as_ptr()
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn wi_bytes_free(bytes: *mut wi_bytes) {
+    guard((), || drop(unsafe { Box::from_raw(bytes) }))
+}
+
+fn handed(frame: Bytes) -> *mut wi_bytes {
+    Box::into_raw(Box::new(wi_bytes(frame)))
+}
+
+unsafe fn frame(bytes: *const u8, len: usize) -> Bytes {
+    if len == 0 {
+        Bytes::new()
+    } else {
+        Bytes::copy_from_slice(unsafe { std::slice::from_raw_parts(bytes, len) })
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn wi_hub_session_try_push(
+    session: *const wi_hub_session,
+    bytes: *const u8,
+    len: usize,
+) -> bool {
+    let session = &unsafe { &*session }.0;
+    guard(false, || {
+        if session.closed.is_cancelled() {
+            return false;
+        }
+        match session.inbound.try_reserve() {
+            Ok(permit) => {
+                permit.send(unsafe { frame(bytes, len) });
+                true
+            }
+            Err(_) => false,
+        }
+    })
+}
+
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn wi_hub_session_push(
     session: *const wi_hub_session,
@@ -429,11 +481,7 @@ pub unsafe extern "C" fn wi_hub_session_push(
     context: *mut c_void,
 ) -> u64 {
     let session = unsafe { &*session }.0.clone();
-    let frame = if len == 0 {
-        Bytes::new()
-    } else {
-        Bytes::copy_from_slice(unsafe { std::slice::from_raw_parts(bytes, len) })
-    };
+    let frame = unsafe { frame(bytes, len) };
     spawn(callback, context, async move {
         let taken = tokio::select! {
             biased;
@@ -448,6 +496,33 @@ pub unsafe extern "C" fn wi_hub_session_push(
     })
 }
 
+/// A pull that finds nothing queued after the refusal was: the caller's write of it returned.
+fn pulled_nothing(session: &Session) {
+    if session.refusing.load(Ordering::SeqCst) {
+        session.refusal_out.notify_one();
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn wi_hub_session_try_pull(session: *const wi_hub_session) -> *mut wi_bytes {
+    let session = &unsafe { &*session }.0;
+    guard(ptr::null_mut(), || {
+        if session.closed.is_cancelled() {
+            return ptr::null_mut();
+        }
+        let Ok(mut outbound) = session.outbound.try_lock() else {
+            return ptr::null_mut();
+        };
+        match outbound.try_recv() {
+            Ok(frame) => handed(frame),
+            Err(_) => {
+                pulled_nothing(session);
+                ptr::null_mut()
+            }
+        }
+    })
+}
+
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn wi_hub_session_pull(
     session: *const wi_hub_session,
@@ -457,14 +532,14 @@ pub unsafe extern "C" fn wi_hub_session_pull(
     let session = unsafe { &*session }.0.clone();
     spawn(callback, context, async move {
         let mut outbound = session.outbound.lock().await;
-        if session.refusing.load(Ordering::SeqCst) && outbound.is_empty() {
-            session.refusal_out.notify_one();
+        if outbound.is_empty() {
+            pulled_nothing(&session);
         }
         tokio::select! {
             biased;
             () = session.closed.cancelled() => Outcome::Finished,
             frame = outbound.recv() => match frame {
-                Some(frame) => Outcome::Bytes(frame.to_vec()),
+                Some(frame) => Outcome::Handle(handed(frame) as usize),
                 None => Outcome::Finished,
             },
         }

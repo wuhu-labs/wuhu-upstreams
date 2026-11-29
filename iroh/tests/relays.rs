@@ -829,6 +829,47 @@ fn a_token_replaced_while_a_failed_relay_backs_off_is_presented_at_once() {
     }
 }
 
+/// The token a failed relay's backoff began with, set again, changes nothing: no dial before the
+/// backoff ends.
+#[test]
+fn the_installed_token_set_again_leaves_a_failed_relays_backoff_alone() {
+    let (relay_a, url_a, seen_a) = door_relay(good_token_only);
+    let (relay_b, direct_b) = spawn_relay();
+    let url_b = slow_proxy(&direct_b);
+    let bad = CString::new("bad").unwrap();
+    let endpoint = bind_to(75, &[(&url_a, Some(&bad)), (&url_b, None)]);
+    let key = key_of(endpoint);
+    assert!(
+        eventually(Duration::from_secs(6), || connected_home(endpoint)
+            == Some(reported(&url_b))),
+        "{:?}",
+        relays(endpoint)
+    );
+    // After the ninth refusal iroh waits 2.56 s or more before it dials A again.
+    assert!(
+        eventually(Duration::from_secs(10), || seen_a.tokens(&key).len() >= 9),
+        "{} refusals",
+        seen_a.tokens(&key).len()
+    );
+    let refusals = seen_a.tokens(&key).len();
+
+    ok(call(|cb, cx| unsafe {
+        wi_endpoint_set_auth_token(endpoint, url_a.as_ptr(), bad.as_ptr(), cb, cx)
+    }));
+    std::thread::sleep(Duration::from_millis(300));
+    assert_eq!(
+        seen_a.tokens(&key).len(),
+        refusals,
+        "no dial of A before its backoff ends"
+    );
+    assert_eq!(state_of(endpoint, &url_a).kind, FAILED);
+    close(endpoint);
+    unsafe {
+        wi_relay_free(relay_a);
+        wi_relay_free(relay_b);
+    }
+}
+
 /// An upgrade gate that passes requests presenting `good` and notes every token it judged.
 struct Gate {
     good: &'static str,

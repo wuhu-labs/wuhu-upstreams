@@ -184,8 +184,12 @@ pub unsafe extern "C" fn wi_endpoint_set_auth_token(
         if endpoint.is_closed() {
             return Outcome::Closed("endpoint closed".into());
         }
-        if !map.contains(&relay) {
+        let Some(installed) = map.get(&relay) else {
             return Outcome::Error(format!("relay URL {relay} is not in the endpoint's map"));
+        };
+        // The token it holds already: a retry would spend the backoff's one immediate dial.
+        if installed.auth_token == auth_token {
+            return Outcome::Ok;
         }
         // The relay's connection actor reads the map at every dial, and a check restarts a dial
         // that presents a token the map no longer holds; a report would only cost time. A retry
