@@ -114,23 +114,30 @@ uint64_t wi_endpoint_bind(const uint8_t secret_key[32], const wi_relay_entry *re
                           size_t relay_count, bool relay_only, const uint8_t *alpn,
                           size_t alpn_len, wi_callback callback, void *context);
 
-/* What a peer may hold on any one connection of an endpoint, dialled or accepted.
- * max_bidi_streams is the bidirectional streams it may have open at once (at least 1): the next
- * waits in the peer's wi_connection_open for new credit, which the endpoint sends once more than
- * an eighth of max_bidi_streams have ended both ways (13 at 100, 129 at 1024). receive_window is
- * the bytes it may have sent on all its streams that the endpoint has not yet handed to a read,
- * 0 for no bound. Each stream also holds at most 1.25 MB unread, and a peer may open 100
- * unidirectional streams, which nothing here reads, so a connection holds at most
- * min(receive_window, (max_bidi_streams + 100) x 1.25 MB) unread: 250 MB at 100 streams and
- * 1.4 GB at 1024 without a receive_window. Nothing here bounds a peer's connections.
+/* What a peer may hold on any one connection of an endpoint, dialled or accepted. On every bind,
+ * wi_endpoint_bind's included, a peer may open no unidirectional stream: nothing here opens or
+ * reads one.
+ * max_bidi_streams (1 to 4096) is the bidirectional streams the peer may have open at once. The
+ * endpoint returns credit for ended streams (ended both ways, the peer's data read to its end) only
+ * once more than an eighth of max_bidi_streams have ended, so a peer can rely on
+ * max_bidi_streams - max_bidi_streams / 8 streams opening at once (88 at 100, 896 at 1024); past
+ * that its wi_connection_open may wait for credit. Every stream costs bookkeeping on both ends
+ * whatever bytes it carries, which the cap bounds and receive_window does not.
+ * receive_window is the stream payload the peer may have sent on the connection that no read took
+ * yet, on every stream whoever opened it; 0 for no bound. It bounds unread stream payload per
+ * connection: it is not memory (packets, stream state and the 10 MB send buffer are outside it),
+ * and it is per connection, not per endpoint or peer: nothing here bounds a peer's connections.
+ * Without it nothing does: each stream holds up to 1.25 MB unread, and the streams this endpoint
+ * opened whose replies it has not read count beside the peer's max_bidi_streams.
+ * The struct is frozen; a later field comes with a new entry point.
  * wi_endpoint_bind binds with { 100, 0 }. */
 typedef struct wi_endpoint_options {
   uint32_t max_bidi_streams;
   uint64_t receive_window;
 } wi_endpoint_options;
 
-/* wi_endpoint_bind with `options` (copied before return). ERROR when max_bidi_streams is 0 or
- * receive_window is past 2^62 - 1. */
+/* wi_endpoint_bind with `options`, read before return; NULL binds { 100, 0 }. ERROR when
+ * max_bidi_streams is 0 or past 4096, or receive_window is past 2^62 - 1. */
 uint64_t wi_endpoint_bind_with(const uint8_t secret_key[32], const wi_relay_entry *relays,
                                size_t relay_count, bool relay_only, const uint8_t *alpn,
                                size_t alpn_len, const wi_endpoint_options *options,

@@ -376,7 +376,7 @@ pub fn bind(seed: u8, url: &CString) -> *mut c_void {
 
 /// A relay-only endpoint over `relays`, each with its token or none.
 pub fn bind_to(seed: u8, relays: &[(&CString, Option<&CString>)]) -> *mut c_void {
-    ok(bind_call(seed, relays, None)).handles[0] as *mut c_void
+    ok(bind_call(seed, relays, Bind::Plain)).handles[0] as *mut c_void
 }
 
 #[repr(C)]
@@ -385,11 +385,19 @@ pub struct EndpointOptions {
     pub receive_window: u64,
 }
 
-/// Binds as `bind_to`, through wi_endpoint_bind_with when given `options`.
+/// How an endpoint is bound: wi_endpoint_bind, or wi_endpoint_bind_with NULL or options.
+#[derive(Clone, Copy)]
+pub enum Bind<'a> {
+    Plain,
+    Null,
+    With(&'a EndpointOptions),
+}
+
+/// Binds as `bind_to`, as `how` says.
 pub fn bind_call(
     seed: u8,
     relays: &[(&CString, Option<&CString>)],
-    options: Option<&EndpointOptions>,
+    how: Bind,
 ) -> mpsc::Receiver<Done> {
     let secret = [seed; 32];
     let alpn = b"wuhu/test/0";
@@ -401,6 +409,11 @@ pub fn bind_call(
         })
         .collect();
     call(|cb, cx| unsafe {
+        let options = match how {
+            Bind::Plain => None,
+            Bind::Null => Some(ptr::null()),
+            Bind::With(options) => Some(options as *const EndpointOptions),
+        };
         match options {
             None => wi_endpoint_bind(
                 secret.as_ptr(),
@@ -524,14 +537,15 @@ pub struct Link {
 
 impl Link {
     pub fn new(seeds: [u8; 2]) -> Self {
-        Self::serving(seeds, None)
+        Self::bound(seeds, [Bind::Plain; 2])
     }
 
-    /// A link whose server binds with `options`.
-    pub fn serving(seeds: [u8; 2], options: Option<&EndpointOptions>) -> Self {
+    /// A link whose server and client bind as `how` says.
+    pub fn bound(seeds: [u8; 2], how: [Bind; 2]) -> Self {
         let (relay, url) = spawn_relay();
-        let server = ok(bind_call(seeds[0], &[(&url, None)], options)).handles[0] as *mut c_void;
-        let client = bind(seeds[1], &url);
+        let [server, client] = [0, 1].map(|end| {
+            ok(bind_call(seeds[end], &[(&url, None)], how[end])).handles[0] as *mut c_void
+        });
         let [outgoing, incoming] = connect([server, client], &url);
         Link {
             relay,

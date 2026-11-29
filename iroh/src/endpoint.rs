@@ -129,10 +129,15 @@ impl wi_endpoint_options {
         max_bidi_streams: 100,
         receive_window: 0,
     };
+    const MAX_BIDI_STREAMS: u32 = 4096;
 
     fn transport(self) -> Result<QuicTransportConfig, String> {
-        if self.max_bidi_streams == 0 {
-            return Err("max_bidi_streams is 0".into());
+        if !(1..=Self::MAX_BIDI_STREAMS).contains(&self.max_bidi_streams) {
+            return Err(format!(
+                "max_bidi_streams {} is outside 1...{}",
+                self.max_bidi_streams,
+                Self::MAX_BIDI_STREAMS
+            ));
         }
         let receive_window = match self.receive_window {
             0 => VarInt::MAX,
@@ -141,6 +146,8 @@ impl wi_endpoint_options {
         };
         Ok(QuicTransportConfig::builder()
             .max_concurrent_bidi_streams(self.max_bidi_streams.into())
+            // Nothing opens or reads a unidirectional stream, so a peer's would only hold bytes.
+            .max_concurrent_uni_streams(VarInt::from_u32(0))
             .receive_window(receive_window)
             .build())
     }
@@ -157,7 +164,6 @@ pub unsafe extern "C" fn wi_endpoint_bind(
     callback: wi_callback,
     context: *mut c_void,
 ) -> u64 {
-    let options = wi_endpoint_options::DEFAULT;
     unsafe {
         wi_endpoint_bind_with(
             secret_key,
@@ -166,7 +172,7 @@ pub unsafe extern "C" fn wi_endpoint_bind(
             relay_only,
             alpn,
             alpn_len,
-            &options,
+            ptr::null(),
             callback,
             context,
         )
@@ -185,7 +191,12 @@ pub unsafe extern "C" fn wi_endpoint_bind_with(
     callback: wi_callback,
     context: *mut c_void,
 ) -> u64 {
-    let transport = unsafe { *options }.transport();
+    let transport = if options.is_null() {
+        wi_endpoint_options::DEFAULT
+    } else {
+        unsafe { *options }
+    }
+    .transport();
     let secret = SecretKey::from_bytes(&unsafe { key(secret_key) });
     let entries: Vec<_> = if relay_count == 0 {
         Vec::new()
