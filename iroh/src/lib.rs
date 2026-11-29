@@ -32,3 +32,13 @@ pub use hub::while_disconnecting;
 /// `wi_hub`) has to finish its relay handshake and admission, 30 s otherwise.
 #[cfg(feature = "test-hooks")]
 pub use hub::set_establish_timeout;
+
+/// For the crate's own tests (the `test-hooks` feature): the next refusal of `hub` (a `wi_hub`)
+/// runs `hook` once, on the session's task, after the refusal is queued for the caller to pull
+/// and before the hub notes which frame it is.
+#[cfg(feature = "test-hooks")]
+pub use hub::while_refusing;
+
+/// For the crate's own tests (the `test-hooks` feature): what a `wi_hub_session` holds and did.
+#[cfg(feature = "test-hooks")]
+pub use hub::{HubSessionProbe, probe_hub_session};

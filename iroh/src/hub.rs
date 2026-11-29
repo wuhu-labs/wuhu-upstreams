@@ -9,14 +9,14 @@ use std::{
     ptr,
     sync::{
         Arc, Mutex, MutexGuard,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
     task::{Context, Poll},
     time::Duration,
 };
 
 use bytes::Bytes;
-use futures_util::{Sink, Stream};
+use futures_util::{FutureExt, Sink, Stream};
 use http::{HeaderValue, header::AUTHORIZATION};
 use iroh::PublicKey;
 use iroh_relay::{
@@ -83,6 +83,33 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+/// A frame the relay wrote for the client.
+struct Outgoing {
+    frame: Bytes,
+    /// The refusal, the session's last frame.
+    refusal: bool,
+}
+
+/// The caller's pulls, numbered from 1 as they start, and the frames they took.
+#[derive(Default)]
+struct Pulls {
+    started: u64,
+    taken: u64,
+    /// The pull that took the last frame taken.
+    taken_by: u64,
+    /// Which frame, counting every one the relay wrote, is the refusal, once admission queued it.
+    refusal: Option<u64>,
+}
+
+impl Pulls {
+    /// The refusal went out: a pull took it, returned, and the caller pulled again, so its write of
+    /// the refusal returned. The refusal is the last frame, so the last one taken once taken.
+    fn refusal_out(&self) -> bool {
+        self.refusal
+            .is_some_and(|n| self.taken >= n && self.started > self.taken_by)
+    }
+}
+
 struct Session {
     /// Why the session ends, once something decided it: the first reason wins.
     reason: Mutex<Option<Ending>>,
@@ -90,18 +117,91 @@ struct Session {
     ended: watch::Sender<Option<Ending>>,
     closed: CancellationToken,
     stalled: AtomicBool,
-    /// Set once the refusal is queued for the caller to pull.
-    refusing: AtomicBool,
-    /// Notified by a pull that starts once the refusal was queued and finds nothing queued: the
-    /// caller took the refusal and came back, so its write of it returned.
+    /// Frames the relay wrote into `outbound`.
+    written: AtomicU64,
+    pulls: Mutex<Pulls>,
+    /// Notified once `Pulls::refusal_out`.
     refusal_out: Notify,
     inbound: mpsc::Sender<Bytes>,
-    outbound: tokio::sync::Mutex<mpsc::Receiver<Bytes>>,
+    outbound: tokio::sync::Mutex<mpsc::Receiver<Outgoing>>,
+    #[cfg(feature = "test-hooks")]
+    hooks: SessionHooks,
+}
+
+#[cfg(feature = "test-hooks")]
+#[derive(Default)]
+struct SessionHooks {
+    /// Pushes and pulls that waited.
+    waited: [std::sync::atomic::AtomicUsize; 2],
+    /// Frames handed out and not freed yet.
+    frames_out: Arc<std::sync::atomic::AtomicUsize>,
 }
 
 impl Session {
     fn mark(&self, ending: Ending) {
         lock(&self.reason).get_or_insert(ending);
+    }
+
+    /// A pull starts: its number. It acknowledges a refusal that went out.
+    fn pull_starts(&self) -> u64 {
+        let mut pulls = lock(&self.pulls);
+        pulls.started += 1;
+        if pulls.refusal_out() {
+            self.refusal_out.notify_one();
+        }
+        pulls.started
+    }
+
+    /// Pull `by` takes `outgoing` from the queue and hands it to the caller.
+    fn hand(&self, by: u64, outgoing: Outgoing) -> *mut wi_bytes {
+        let mut pulls = lock(&self.pulls);
+        pulls.taken += 1;
+        pulls.taken_by = by;
+        drop(pulls);
+        #[cfg(feature = "test-hooks")]
+        self.hooks.frames_out.fetch_add(1, Ordering::SeqCst);
+        Box::into_raw(Box::new(wi_bytes {
+            frame: outgoing.frame,
+            refusal: outgoing.refusal,
+            #[cfg(feature = "test-hooks")]
+            out: self.hooks.frames_out.clone(),
+        }))
+    }
+
+    /// Admission queued the refusal as frame `n`. Its pull may have been taken already, and the
+    /// caller may have pulled again since.
+    fn refusal_queued(&self, n: u64) {
+        let mut pulls = lock(&self.pulls);
+        pulls.refusal = Some(n);
+        if pulls.refusal_out() {
+            self.refusal_out.notify_one();
+        }
+    }
+
+    /// `work`, noting for the tests (the `test-hooks` feature) whether it waited: way 0 a push, 1
+    /// a pull.
+    #[cfg(feature = "test-hooks")]
+    fn noting_wait<F: Future>(
+        self: &Arc<Self>,
+        way: usize,
+        work: F,
+    ) -> impl Future<Output = F::Output> {
+        let session = self.clone();
+        let mut work = Box::pin(work);
+        let mut noted = false;
+        std::future::poll_fn(move |cx| {
+            let poll = work.as_mut().poll(cx);
+            if poll.is_pending() && !noted {
+                noted = true;
+                session.hooks.waited[way].fetch_add(1, Ordering::SeqCst);
+            }
+            poll
+        })
+    }
+
+    #[cfg(not(feature = "test-hooks"))]
+    fn noting_wait<F: Future>(self: &Arc<Self>, _: usize, work: F) -> F {
+        work
     }
 
     async fn ending(&self) -> Ending {
@@ -134,6 +234,8 @@ struct Hub {
     establish_timeout: Mutex<Duration>,
     #[cfg(feature = "test-hooks")]
     while_disconnecting: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    #[cfg(feature = "test-hooks")]
+    while_refusing: Mutex<Option<Box<dyn FnOnce() + Send>>>,
 }
 
 impl Hub {
@@ -165,14 +267,19 @@ struct HubIo {
     session: Arc<Session>,
     registry: Arc<Mutex<Registry>>,
     inbound: mpsc::Receiver<Bytes>,
-    outbound: PollSender<Bytes>,
+    outbound: PollSender<Outgoing>,
     read_closed: Pin<Box<WaitForCancellationFutureOwned>>,
     write_closed: Pin<Box<WaitForCancellationFutureOwned>>,
     finished: bool,
+    /// Set as admission writes its refusal.
+    refusing: bool,
 }
 
 impl Drop for HubIo {
     fn drop(&mut self) {
+        // Before the end is published, so that a push the caller starts once it sees the end is
+        // refused, not taken for a relay that is gone.
+        self.inbound.close();
         lock(&self.registry).sessions.remove(&self.id);
         let ending = lock(&self.session.reason).clone().unwrap_or_else(|| {
             Ending::Failed(if self.session.stalled.load(Ordering::Relaxed) {
@@ -218,9 +325,12 @@ impl Sink<Bytes> for HubIo {
     }
 
     fn start_send(mut self: Pin<&mut Self>, frame: Bytes) -> Result<(), Self::Error> {
+        let refusal = self.refusing;
         self.outbound
-            .send_item(frame)
-            .map_err(|_| Ending::ClientClosed.message().into())
+            .send_item(Outgoing { frame, refusal })
+            .map_err(|_| StreamError::from(Ending::ClientClosed.message()))?;
+        self.session.written.fetch_add(1, Ordering::SeqCst);
+        Ok(())
     }
 
     fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
@@ -267,10 +377,20 @@ async fn admit(
             Ok(guard)
         }
         denied => {
+            io.refusing = true;
+            let written = io.session.written.load(Ordering::SeqCst);
             let _ = authentication.authorize_if(denied, io).await;
+            let refusal = io.session.written.load(Ordering::SeqCst);
+            if refusal == written {
+                return Err(Ending::ClientClosed);
+            }
+            #[cfg(feature = "test-hooks")]
+            if let Some(hook) = lock(&hub.while_refusing).take() {
+                hook();
+            }
             // Refused once the caller's next pull says the refusal went out; a caller whose write
             // of it holds ends failed, so it aborts its transport.
-            io.session.refusing.store(true, Ordering::SeqCst);
+            io.session.refusal_queued(refusal);
             match tokio::time::timeout(REFUSAL_TIMEOUT, io.session.refusal_out.notified()).await {
                 Ok(()) => Err(Ending::Refused),
                 Err(_) => Err(Ending::Failed(REFUSAL_HELD.into())),
@@ -336,6 +456,8 @@ pub unsafe extern "C" fn wi_hub_new(access: wi_relay_access) -> *mut wi_hub {
             establish_timeout: Mutex::new(ESTABLISH_TIMEOUT),
             #[cfg(feature = "test-hooks")]
             while_disconnecting: Mutex::new(None),
+            #[cfg(feature = "test-hooks")]
+            while_refusing: Mutex::new(None),
         }))))
     })
 }
@@ -383,10 +505,13 @@ pub unsafe extern "C" fn wi_hub_accept(
             ended: watch::Sender::new(None),
             closed: closed.clone(),
             stalled: AtomicBool::new(false),
-            refusing: AtomicBool::new(false),
+            written: AtomicU64::new(0),
+            pulls: Mutex::default(),
             refusal_out: Notify::new(),
             inbound,
             outbound: tokio::sync::Mutex::new(outbound),
+            #[cfg(feature = "test-hooks")]
+            hooks: SessionHooks::default(),
         });
         let (id, shut) = {
             let mut registry = lock(&hub.registry);
@@ -404,6 +529,7 @@ pub unsafe extern "C" fn wi_hub_accept(
             read_closed: Box::pin(closed.clone().cancelled_owned()),
             write_closed: Box::pin(closed.cancelled_owned()),
             finished: false,
+            refusing: false,
         };
         let started = if shut {
             Err(Ending::Shutdown)
@@ -425,22 +551,35 @@ pub unsafe extern "C" fn wi_hub_accept(
 
 /// A frame for the client, the caller's until `wi_bytes_free`.
 #[allow(non_camel_case_types)]
-pub struct wi_bytes(Bytes);
+pub struct wi_bytes {
+    frame: Bytes,
+    refusal: bool,
+    #[cfg(feature = "test-hooks")]
+    out: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+#[cfg(feature = "test-hooks")]
+impl Drop for wi_bytes {
+    fn drop(&mut self) {
+        self.out.fetch_sub(1, Ordering::SeqCst);
+    }
+}
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn wi_bytes_data(bytes: *const wi_bytes, len: *mut usize) -> *const u8 {
-    let bytes = &unsafe { &*bytes }.0;
+    let bytes = &unsafe { &*bytes }.frame;
     unsafe { *len = bytes.len() };
     bytes.as_ptr()
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn wi_bytes_free(bytes: *mut wi_bytes) {
-    guard((), || drop(unsafe { Box::from_raw(bytes) }))
+pub unsafe extern "C" fn wi_bytes_is_refusal(bytes: *const wi_bytes) -> bool {
+    unsafe { &*bytes }.refusal
 }
 
-fn handed(frame: Bytes) -> *mut wi_bytes {
-    Box::into_raw(Box::new(wi_bytes(frame)))
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn wi_bytes_free(bytes: *mut wi_bytes) {
+    guard((), || drop(unsafe { Box::from_raw(bytes) }))
 }
 
 unsafe fn frame(bytes: *const u8, len: usize) -> Bytes {
@@ -483,10 +622,11 @@ pub unsafe extern "C" fn wi_hub_session_push(
     let session = unsafe { &*session }.0.clone();
     let frame = unsafe { frame(bytes, len) };
     spawn(callback, context, async move {
+        let send = session.noting_wait(0, session.inbound.send(frame));
         let taken = tokio::select! {
             biased;
             () = session.closed.cancelled() => false,
-            sent = session.inbound.send(frame) => sent.is_ok(),
+            sent = send => sent.is_ok(),
         };
         if taken {
             Outcome::Ok
@@ -496,29 +636,22 @@ pub unsafe extern "C" fn wi_hub_session_push(
     })
 }
 
-/// A pull that finds nothing queued after the refusal was: the caller's write of it returned.
-fn pulled_nothing(session: &Session) {
-    if session.refusing.load(Ordering::SeqCst) {
-        session.refusal_out.notify_one();
-    }
-}
-
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn wi_hub_session_try_pull(session: *const wi_hub_session) -> *mut wi_bytes {
     let session = &unsafe { &*session }.0;
     guard(ptr::null_mut(), || {
+        let pull = session.pull_starts();
         if session.closed.is_cancelled() {
             return ptr::null_mut();
         }
         let Ok(mut outbound) = session.outbound.try_lock() else {
             return ptr::null_mut();
         };
-        match outbound.try_recv() {
-            Ok(frame) => handed(frame),
-            Err(_) => {
-                pulled_nothing(session);
-                ptr::null_mut()
-            }
+        // One poll, not `try_recv`: a frame whose send is still being published leaves the poll
+        // pending, where `try_recv` parks the thread until it is.
+        match tokio::task::unconstrained(outbound.recv()).now_or_never() {
+            Some(Some(outgoing)) => session.hand(pull, outgoing),
+            _ => ptr::null_mut(),
         }
     })
 }
@@ -530,16 +663,20 @@ pub unsafe extern "C" fn wi_hub_session_pull(
     context: *mut c_void,
 ) -> u64 {
     let session = unsafe { &*session }.0.clone();
+    if callback.is_none() {
+        return spawn(None, context, async {
+            Outcome::Error("no callback".into())
+        });
+    }
+    let pull = session.pull_starts();
     spawn(callback, context, async move {
         let mut outbound = session.outbound.lock().await;
-        if outbound.is_empty() {
-            pulled_nothing(&session);
-        }
+        let next = session.noting_wait(1, outbound.recv());
         tokio::select! {
             biased;
             () = session.closed.cancelled() => Outcome::Finished,
-            frame = outbound.recv() => match frame {
-                Some(frame) => Outcome::Handle(handed(frame) as usize),
+            outgoing = next => match outgoing {
+                Some(outgoing) => Outcome::Handle(session.hand(pull, outgoing) as usize),
                 None => Outcome::Finished,
             },
         }
@@ -634,4 +771,41 @@ pub unsafe fn while_disconnecting(hub: *const c_void, hook: Box<dyn FnOnce() + S
 pub unsafe fn set_establish_timeout(hub: *const c_void, timeout: Duration) {
     let hub = unsafe { &*(hub as *const wi_hub) };
     *lock(&hub.0.establish_timeout) = timeout;
+}
+
+#[cfg(feature = "test-hooks")]
+pub unsafe fn while_refusing(hub: *const c_void, hook: Box<dyn FnOnce() + Send>) {
+    let hub = unsafe { &*(hub as *const wi_hub) };
+    *lock(&hub.0.while_refusing) = Some(hook);
+}
+
+/// What the tests (the `test-hooks` feature) see of a session.
+#[cfg(feature = "test-hooks")]
+pub struct HubSessionProbe {
+    /// Pushes and pulls of the ABI that waited.
+    pub waited: [usize; 2],
+    /// The relay waits to write its next frame: the session holds as many unpulled as it takes.
+    pub stalled: bool,
+    /// Frames the relay wrote that no pull took yet, and those pulls took.
+    pub unpulled: u64,
+    pub taken: u64,
+    /// Frames handed out and not freed yet, live past the session.
+    pub frames_out: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+#[cfg(feature = "test-hooks")]
+pub unsafe fn probe_hub_session(session: *const c_void) -> HubSessionProbe {
+    let session = &unsafe { &*(session as *const wi_hub_session) }.0;
+    let taken = lock(&session.pulls).taken;
+    HubSessionProbe {
+        waited: session
+            .hooks
+            .waited
+            .each_ref()
+            .map(|n| n.load(Ordering::SeqCst)),
+        stalled: session.stalled.load(Ordering::SeqCst),
+        unpulled: session.written.load(Ordering::SeqCst).saturating_sub(taken),
+        taken,
+        frames_out: session.hooks.frames_out.clone(),
+    }
 }
