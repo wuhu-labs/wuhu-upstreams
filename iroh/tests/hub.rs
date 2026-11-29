@@ -144,28 +144,46 @@ struct Pulled {
     frame: Option<Frame>,
 }
 
+/// Where a pull's reply goes, and the flag it sets once it ran.
+struct Reply {
+    sender: oneshot::Sender<Pulled>,
+    replied: Arc<AtomicBool>,
+}
+
 /// The reply to a pull: a frame whose answer nobody waits for any more drops, so is freed, with
-/// the answer.
+/// the answer, before the reply is noted.
 unsafe extern "C" fn pulled(context: *mut c_void, result: *const WiResult) {
-    let sender = unsafe { Box::from_raw(context as *mut oneshot::Sender<Pulled>) };
+    let Reply { sender, replied } = *unsafe { Box::from_raw(context as *mut Reply) };
     let result = unsafe { &*result };
     let _ = sender.send(Pulled {
         status: result.status,
         frame: (result.status == OK).then(|| Frame(result.handles[0] as usize)),
     });
+    replied.store(true, Ordering::SeqCst);
 }
 
 /// Starts a pull of `session`: the operation and its answer.
 fn pull(session: usize) -> (u64, oneshot::Receiver<Pulled>) {
+    let (id, answer, _) = pull_replied(session);
+    (id, answer)
+}
+
+/// `pull`, and a flag set once its reply ran.
+fn pull_replied(session: usize) -> (u64, oneshot::Receiver<Pulled>, Arc<AtomicBool>) {
     let (sender, answer) = oneshot::channel();
+    let replied = Arc::new(AtomicBool::new(false));
+    let reply = Reply {
+        sender,
+        replied: replied.clone(),
+    };
     let id = unsafe {
         wi_hub_session_pull(
             session as *const c_void,
             Some(pulled),
-            Box::into_raw(Box::new(sender)) as *mut c_void,
+            Box::into_raw(Box::new(reply)) as *mut c_void,
         )
     };
-    (id, answer)
+    (id, answer, replied)
 }
 
 /// The next frame of `session`, if the hub hands one over without waiting.
@@ -216,7 +234,7 @@ const DRAINING: usize = usize::MAX;
 /// one caller that never overlaps its own calls: one reader hands the client's frames over one
 /// at a time, one writer takes the client's frames one at a time.
 struct Accepted {
-    /// The `wi_hub_session`, live until the session has ended.
+    /// The `wi_hub_session`, freed with the last holder of this, never by the acceptor's tasks.
     session: usize,
     seen: Mutex<Seen>,
     /// How many more frames the acceptor takes from the session before it waits; `DRAINING`
@@ -241,6 +259,12 @@ struct Accepted {
     pending: Mutex<[Option<(u64, usize)>; 2]>,
     /// Pushes and pulls cancelled, each of which the acceptor started again.
     cancelled: [AtomicUsize; 2],
+}
+
+impl Drop for Accepted {
+    fn drop(&mut self) {
+        unsafe { wi_hub_session_free(self.session as *mut c_void) };
+    }
 }
 
 impl Accepted {
@@ -603,14 +627,9 @@ async fn serve(
     let writer = accepted.clone();
     let writing = tokio::spawn(async move {
         loop {
-            if budget.wait_for(|left| *left > 0).await.map(|_| ()).is_err() {
+            if !spend(&writer.budget, &mut budget).await {
                 return;
             }
-            writer.budget.send_modify(|left| {
-                if *left != DRAINING {
-                    *left -= 1;
-                }
-            });
             let refused = writer.refusals.load(Ordering::SeqCst) > 0;
             let fast = try_pull(session);
             if refused {
@@ -652,7 +671,29 @@ async fn serve(
     let _ = writing.await;
     reading.abort();
     let _ = reading.await;
-    unsafe { wi_hub_session_free(session as *mut c_void) };
+}
+
+/// Takes one frame of `budget` once there is one, checked and taken in one step so that a `pause`
+/// cannot land between the two: false once the budget is gone.
+async fn spend(budget: &watch::Sender<usize>, seen: &mut watch::Receiver<usize>) -> bool {
+    loop {
+        seen.borrow_and_update();
+        let mut spent = false;
+        budget.send_if_modified(|left| {
+            spent = *left > 0;
+            if !spent || *left == DRAINING {
+                return false;
+            }
+            *left -= 1;
+            true
+        });
+        if spent {
+            return true;
+        }
+        if seen.changed().await.is_err() {
+            return false;
+        }
+    }
 }
 
 /// Hands `frame` to the session at once or by a push that may wait, pushed again when cancelled:
@@ -1050,6 +1091,12 @@ fn a_session_that_never_answers_the_challenge_ends_failed_at_the_establishment_d
     unsafe { wuhu_iroh::set_establish_timeout(bridge.hub(), Duration::from_millis(300)) };
     let started = Instant::now();
     let raw = raw_session(&bridge);
+    // The relay's side of the session, its inbound queue included, stays until the late push.
+    let (pushed, late_pushed) = std::sync::mpsc::channel::<()>();
+    let hold = move || {
+        let _ = tokio::task::block_in_place(|| late_pushed.recv_timeout(Duration::from_secs(5)));
+    };
+    unsafe { wuhu_iroh::after_session_ends(raw as *const c_void, Box::new(hold)) };
     assert!(
         !challenge(raw).bytes().is_empty(),
         "the relay sent its challenge"
@@ -1066,6 +1113,7 @@ fn a_session_that_never_answers_the_challenge_ends_failed_at_the_establishment_d
         !try_push(raw, b"late"),
         "a session that ended takes no frame without waiting"
     );
+    let _ = pushed.send(());
     unsafe { wi_hub_session_free(raw as *mut c_void) };
 }
 
@@ -1352,15 +1400,14 @@ fn a_frame_pulled_for_an_answer_nobody_waits_for_is_freed() {
     let bridge = Bridge::new();
     let raw = raw_session(&bridge);
     let out = probe(raw).frames_out;
-    let (_, answer) = pull(raw);
+    let (_, answer, replied) = pull_replied(raw);
     drop(answer);
     assert!(
-        eventually(Duration::from_secs(5), || probe(raw).taken == 1
-            && out.load(Ordering::SeqCst) == 0),
-        "the challenge was taken and freed: {} taken, {} out",
-        probe(raw).taken,
-        out.load(Ordering::SeqCst)
+        eventually(Duration::from_secs(5), || replied.load(Ordering::SeqCst)),
+        "the pull replied"
     );
+    assert_eq!(probe(raw).taken, 1, "the pull took the challenge");
+    assert_eq!(out.load(Ordering::SeqCst), 0, "and its frame was freed");
     unsafe { wi_hub_session_free(raw as *mut c_void) };
 }
 
@@ -1432,7 +1479,10 @@ fn a_pull_without_a_callback_takes_no_frame() {
         eventually(Duration::from_secs(5), || probe(raw).unpulled == 1),
         "the challenge is queued"
     );
+    let started = probe(raw).started;
     unsafe { wi_hub_session_pull(raw as *const c_void, None, ptr::null_mut()) };
+    // A pull that starts counts itself before the call returns.
+    assert_eq!(probe(raw).started, started, "no pull started");
     assert_eq!(probe(raw).taken, 0);
     assert!(
         !challenge(raw).bytes().is_empty(),
@@ -1525,6 +1575,57 @@ fn a_refusal_ends_refused_once_the_caller_pulls_again_after_the_pull_that_took_i
         "at once, not at the write timeout: {:?}",
         noted.elapsed()
     );
+    client.join().unwrap();
+}
+
+#[test]
+fn a_pull_that_found_nothing_as_the_refusal_was_written_acknowledges_no_refusal() {
+    let bridge = Bridge::new();
+    bridge.admission.refused.lock().unwrap().push(key_of(80));
+    *bridge.admission.holding.lock().unwrap() = true;
+    // The acceptor takes the challenge, then nothing more.
+    bridge.budget.store(1, Ordering::SeqCst);
+    let client = bridge.refused_client(80);
+    assert!(
+        eventually(Duration::from_secs(5), || bridge
+            .admission
+            .held
+            .lock()
+            .unwrap()
+            .len()
+            == 1),
+        "admission waits"
+    );
+    let session = bridge.session(0);
+    assert_eq!(
+        session.took.load(Ordering::SeqCst),
+        1,
+        "the challenge went out"
+    );
+    let (hooked, ran) = std::sync::mpsc::channel();
+    let pulled = session.clone();
+    let hook = move || {
+        // The session is refusing and the queue is empty: the refusal is not in it yet.
+        let _ = hooked.send(try_pull(pulled.session).is_none());
+    };
+    unsafe { wuhu_iroh::as_refusal_writes(session.session as *const c_void, Box::new(hook)) };
+    let (_, admission) = bridge.admission.held.lock().unwrap().remove(0);
+    unsafe { wi_admission_complete(admission as *mut c_void, false) };
+    assert!(
+        ran.recv_timeout(Duration::from_secs(5)).unwrap(),
+        "a pull as the refusal was written found nothing"
+    );
+    assert!(
+        eventually(Duration::from_secs(4), || session.ending().is_some()),
+        "the refused session ended"
+    );
+    let (code, message) = session.ending().unwrap();
+    assert_eq!(
+        code, FAILED,
+        "a refusal nobody pulled ended {code}: {message}"
+    );
+    assert!(message.contains("2 s"), "{message}");
+    session.drain();
     client.join().unwrap();
 }
 

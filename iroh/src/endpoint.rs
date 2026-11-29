@@ -39,6 +39,7 @@ pub struct wi_endpoint {
 struct TokenHooks {
     while_setting: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
     retries: std::sync::atomic::AtomicUsize,
+    arrived: std::sync::atomic::AtomicUsize,
 }
 
 /// The endpoint's connections, so that its close goes through each one's `Closer`.
@@ -268,6 +269,10 @@ pub unsafe extern "C" fn wi_endpoint_set_auth_token(
             return Outcome::Closed("endpoint closed".into());
         }
         {
+            #[cfg(feature = "test-hooks")]
+            hooks
+                .arrived
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             // One change at a time, so that of two setting one token only the first replaces it.
             let _replacing = replacing.lock().unwrap_or_else(|e| e.into_inner());
             let Some(installed) = map.get(&relay) else {
@@ -847,6 +852,14 @@ pub unsafe extern "C" fn wi_connection_free(connection: *mut wi_connection) {
 pub unsafe fn while_setting_token(endpoint: *const c_void, hook: Arc<dyn Fn() + Send + Sync>) {
     let this = unsafe { &*(endpoint as *const wi_endpoint) };
     *this.token_hooks.while_setting.lock().unwrap() = Some(hook);
+}
+
+#[cfg(feature = "test-hooks")]
+pub unsafe fn token_setters_arrived(endpoint: *const c_void) -> usize {
+    let this = unsafe { &*(endpoint as *const wi_endpoint) };
+    this.token_hooks
+        .arrived
+        .load(std::sync::atomic::Ordering::SeqCst)
 }
 
 #[cfg(feature = "test-hooks")]
