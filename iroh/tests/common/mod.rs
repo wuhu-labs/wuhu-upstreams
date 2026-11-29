@@ -57,6 +57,24 @@ pub struct Access {
 }
 
 #[repr(C)]
+pub struct Upgrade {
+    pub context: *mut c_void,
+    pub check: Option<unsafe extern "C" fn(*mut c_void, *const c_char) -> bool>,
+    pub release: Option<unsafe extern "C" fn(*mut c_void)>,
+}
+
+impl Upgrade {
+    /// No gate: every request goes on to the handshake.
+    pub fn none() -> Self {
+        Upgrade {
+            context: ptr::null_mut(),
+            check: None,
+            release: None,
+        }
+    }
+}
+
+#[repr(C)]
 pub struct RelayEntry {
     pub url: *const c_char,
     pub auth_token: *const c_char,
@@ -79,6 +97,7 @@ pub struct RawRelayState {
     pub url: *const c_char,
     pub kind: u32,
     pub last_error: *const c_char,
+    pub denied: bool,
     pub latency_micros: u64,
 }
 
@@ -103,6 +122,7 @@ pub struct RelayState {
     pub url: String,
     pub kind: u32,
     pub last_error: Option<String>,
+    pub denied: bool,
     pub latency_micros: u64,
 }
 
@@ -141,9 +161,11 @@ unsafe extern "C" {
         cert: *const c_char,
         key: *const c_char,
         access: Access,
+        upgrade: Upgrade,
         callback: Callback,
         context: *mut c_void,
     ) -> u64;
+    pub fn wi_relay_address_valid(address: *const c_char) -> bool;
     pub fn wi_relay_address(relay: *const c_void, out: *mut c_char, capacity: usize) -> usize;
     pub fn wi_relay_disconnect(relay: *const c_void, key: *const u8) -> bool;
     pub fn wi_relay_free(relay: *mut c_void);
@@ -307,9 +329,22 @@ pub fn spawn_relay_with(
 }
 
 pub fn spawn_relay_access(access: Access) -> (*mut c_void, CString) {
+    spawn_relay_gated(access, Upgrade::none())
+}
+
+/// A plain-HTTP relay on a free localhost port behind `upgrade`: the relay and its URL.
+pub fn spawn_relay_gated(access: Access, upgrade: Upgrade) -> (*mut c_void, CString) {
     let http = CString::new("127.0.0.1:0").unwrap();
     let relay = ok(call(|cb, cx| unsafe {
-        wi_relay_spawn(http.as_ptr(), ptr::null(), ptr::null(), access, cb, cx)
+        wi_relay_spawn(
+            http.as_ptr(),
+            ptr::null(),
+            ptr::null(),
+            access,
+            upgrade,
+            cb,
+            cx,
+        )
     }))
     .handles[0] as *mut c_void;
     let mut address = [0 as c_char; 64];
@@ -372,6 +407,7 @@ pub fn relays(endpoint: *mut c_void) -> Vec<RelayState> {
                 url: owned(raw.url).expect("a URL"),
                 kind: raw.kind,
                 last_error: owned(raw.last_error),
+                denied: raw.denied,
                 latency_micros: raw.latency_micros,
             }
         })

@@ -188,8 +188,11 @@ pub unsafe extern "C" fn wi_endpoint_set_auth_token(
             return Outcome::Error(format!("relay URL {relay} is not in the endpoint's map"));
         }
         // The relay's connection actor reads the map at every dial, and a check restarts a dial
-        // that presents a token the map no longer holds; a report would only cost time.
-        map.insert(relay.clone(), relay_config(relay, auth_token));
+        // that presents a token the map no longer holds; a report would only cost time. A retry
+        // ends a backoff the actor waits out after a dial with the old token, say one the relay
+        // denied, so the new token is presented now; it leaves a dial or a connection alone.
+        map.insert(relay.clone(), relay_config(relay.clone(), auth_token));
+        endpoint.retry_relay(&relay).await;
         Outcome::Ok
     })
 }
@@ -365,6 +368,7 @@ pub struct wi_relay_state {
     url: *const c_char,
     kind: wi_relay_kind,
     last_error: *const c_char,
+    denied: bool,
     latency_micros: u64,
 }
 
@@ -372,6 +376,7 @@ struct RelayState {
     url: CString,
     kind: wi_relay_kind,
     last_error: Option<CString>,
+    denied: bool,
     latency_micros: u64,
 }
 
@@ -399,6 +404,9 @@ pub unsafe extern "C" fn wi_endpoint_relays(endpoint: *const wi_endpoint) -> *mu
             .map(|url| {
                 let failure = failures.iter().find(|status| status.url() == url);
                 let mut last_error = None;
+                // Whether the relay refused the credentials of the connection `last_error` is
+                // about: its upgrade gate (401) or its access check after the handshake.
+                let mut denied = false;
                 let mut latency_micros = 0;
                 let kind = match (&home, &report) {
                     (Some(home), _) if home.url() == url => {
@@ -406,6 +414,7 @@ pub unsafe extern "C" fn wi_endpoint_relays(endpoint: *const wi_endpoint) -> *mu
                             wi_relay_kind::WI_RELAY_HOME_CONNECTED
                         } else if let Some(error) = home.last_error() {
                             last_error = Some(format!("{error:#}"));
+                            denied = home.auth_denied_reason().is_some();
                             wi_relay_kind::WI_RELAY_HOME_DISCONNECTED
                         } else {
                             // iroh drops the home's error once a redial starts; the record
@@ -413,6 +422,8 @@ pub unsafe extern "C" fn wi_endpoint_relays(endpoint: *const wi_endpoint) -> *mu
                             last_error = failure
                                 .and_then(|failure| failure.last_error())
                                 .map(|error| format!("{error:#}"));
+                            denied = failure
+                                .is_some_and(|failure| failure.auth_denied_reason().is_some());
                             wi_relay_kind::WI_RELAY_HOME_CONNECTING
                         }
                     }
@@ -425,6 +436,8 @@ pub unsafe extern "C" fn wi_endpoint_relays(endpoint: *const wi_endpoint) -> *mu
                                     |error| format!("{error:#}"),
                                 ),
                         );
+                        denied =
+                            failure.is_some_and(|failure| failure.auth_denied_reason().is_some());
                         wi_relay_kind::WI_RELAY_FAILED
                     }
                     (_, None) => wi_relay_kind::WI_RELAY_UNPROBED,
@@ -446,6 +459,7 @@ pub unsafe extern "C" fn wi_endpoint_relays(endpoint: *const wi_endpoint) -> *mu
                     url: c_string(url.as_str()),
                     kind,
                     last_error: last_error.as_deref().map(c_string),
+                    denied,
                     latency_micros,
                 }
             })
@@ -467,6 +481,7 @@ pub unsafe extern "C" fn wi_relays_get(relays: *const wi_relays, index: usize) -
         url: ptr::null(),
         kind: wi_relay_kind::WI_RELAY_UNPROBED,
         last_error: ptr::null(),
+        denied: false,
         latency_micros: 0,
     };
     guard(missing, || match relays.0.get(index) {
@@ -477,12 +492,14 @@ pub unsafe extern "C" fn wi_relays_get(relays: *const wi_relays, index: usize) -
                 .last_error
                 .as_ref()
                 .map_or(ptr::null(), |e| e.as_ptr()),
+            denied: state.denied,
             latency_micros: state.latency_micros,
         },
         None => wi_relay_state {
             url: ptr::null(),
             kind: wi_relay_kind::WI_RELAY_UNPROBED,
             last_error: ptr::null(),
+            denied: false,
             latency_micros: 0,
         },
     })

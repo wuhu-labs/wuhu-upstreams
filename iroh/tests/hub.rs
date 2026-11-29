@@ -413,6 +413,7 @@ async fn serve(mut stream: TcpStream, hub: usize, sessions: Arc<Mutex<Vec<Arc<Ac
     accepted.seen.lock().unwrap().ending = Some((ended.code, ended.message));
     let _ = writing.await;
     reading.abort();
+    let _ = reading.await;
     unsafe { wi_hub_session_free(session as *mut c_void) };
 }
 

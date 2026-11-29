@@ -5,7 +5,10 @@ mod common;
 use std::{
     ffi::{CStr, CString, c_char, c_void},
     ptr,
-    sync::Mutex,
+    sync::{
+        Mutex,
+        atomic::{AtomicBool, Ordering::SeqCst},
+    },
     time::{Duration, Instant},
 };
 
@@ -338,6 +341,7 @@ fn a_relay_that_refuses_the_endpoint_is_redialled_with_backoff_only_and_each_red
         match state.kind {
             HOME_DISCONNECTED => {
                 assert!(!error.is_empty(), "disconnected without an error");
+                assert!(state.denied, "a refusal is not a denial: {state:?}");
                 failed = true;
             }
             // A redial can start before a sample sees the failure itself.
@@ -704,16 +708,23 @@ fn a_failed_relay_that_connects_again_wakes_the_states_watch_with_no_report_or_h
     }
 }
 
-/// A relay that refused the endpoint's token gets a new token; a dial naming that relay goes
-/// out at once, not after the relay's redial backoff, and presents the new token.
+static A_OPEN: AtomicBool = AtomicBool::new(false);
+
+/// The peer of the test below, always; everyone else once `A_OPEN`.
+fn while_a_is_open(key: &[u8; 32], _: Option<&str>) -> bool {
+    *key == public_key(49) || A_OPEN.load(SeqCst)
+}
+
+/// A relay that refused the endpoint admits it again while the endpoint waits out its redial
+/// backoff; a dial naming that relay goes out at once, not after the backoff. (A token change
+/// ends the backoff by itself: see the test after this one.)
 #[test]
-fn a_dial_naming_a_failed_relay_connects_at_once_with_its_current_token() {
-    let (relay_a, url_a, seen_a) = door_relay(good_token_only);
+fn a_dial_naming_a_failed_relay_connects_at_once() {
+    let (relay_a, url_a, seen_a) = door_relay(while_a_is_open);
     let (relay_b, direct_b) = spawn_relay();
     let url_b = slow_proxy(&direct_b);
-    let (bad, good) = (CString::new("bad").unwrap(), CString::new("good").unwrap());
-    let peer = bind_to(49, &[(&url_a, Some(&good))]);
-    let endpoint = bind_to(50, &[(&url_a, Some(&bad)), (&url_b, None)]);
+    let peer = bind_to(49, &[(&url_a, None)]);
+    let endpoint = bind_to(50, &[(&url_a, None), (&url_b, None)]);
     let key = key_of(endpoint);
     assert!(
         eventually(Duration::from_secs(6), || connected_home(endpoint)
@@ -731,13 +742,12 @@ fn a_dial_naming_a_failed_relay_connects_at_once_with_its_current_token() {
         seen_a.tokens(&key).len()
     );
 
-    ok(call(|cb, cx| unsafe {
-        wi_endpoint_set_auth_token(endpoint, url_a.as_ptr(), good.as_ptr(), cb, cx)
-    }));
+    A_OPEN.store(true, SeqCst);
+    std::thread::sleep(Duration::from_millis(200));
     assert_eq!(
         state_of(endpoint, &url_a).kind,
         FAILED,
-        "a token change alone connects nothing"
+        "a relay admitting again connects nothing before the backoff ends"
     );
 
     let accepted = call(|cb, cx| unsafe { wi_endpoint_accept(peer, cb, cx) });
@@ -754,12 +764,6 @@ fn a_dial_naming_a_failed_relay_connects_at_once_with_its_current_token() {
             != FAILED),
         "the dial's connection to A ended its failure"
     );
-    assert_eq!(
-        seen_a.tokens(&key).last().cloned().flatten().as_deref(),
-        Some("good"),
-        "{:?}",
-        seen_a.tokens(&key)
-    );
     unsafe {
         wi_connection_free(outgoing);
         wi_connection_free(incoming);
@@ -770,6 +774,185 @@ fn a_dial_naming_a_failed_relay_connects_at_once_with_its_current_token() {
         wi_relay_free(relay_a);
         wi_relay_free(relay_b);
     }
+}
+
+/// A relay that refused the endpoint's token gets a new token while the endpoint waits out its
+/// redial backoff: the endpoint dials it at once, presenting the new token, with no dial of a
+/// peer to ask for it.
+#[test]
+fn a_token_replaced_while_a_failed_relay_backs_off_is_presented_at_once() {
+    let (relay_a, url_a, seen_a) = door_relay(good_token_only);
+    let (relay_b, direct_b) = spawn_relay();
+    let url_b = slow_proxy(&direct_b);
+    let (bad, good) = (CString::new("bad").unwrap(), CString::new("good").unwrap());
+    let endpoint = bind_to(58, &[(&url_a, Some(&bad)), (&url_b, None)]);
+    let key = key_of(endpoint);
+    assert!(
+        eventually(Duration::from_secs(6), || connected_home(endpoint)
+            == Some(reported(&url_b))),
+        "{:?}",
+        relays(endpoint)
+    );
+    assert_eq!(state_of(endpoint, &url_a).kind, FAILED);
+    assert!(
+        state_of(endpoint, &url_a).denied,
+        "{:?}",
+        state_of(endpoint, &url_a)
+    );
+    assert!(
+        eventually(Duration::from_secs(10), || seen_a.tokens(&key).len() >= 9),
+        "{} refusals",
+        seen_a.tokens(&key).len()
+    );
+
+    let started = Instant::now();
+    ok(call(|cb, cx| unsafe {
+        wi_endpoint_set_auth_token(endpoint, url_a.as_ptr(), good.as_ptr(), cb, cx)
+    }));
+    assert!(
+        eventually(Duration::from_secs(2), || state_of(endpoint, &url_a).kind
+            != FAILED),
+        "still failed {:?} after the token change: {:?}",
+        started.elapsed(),
+        state_of(endpoint, &url_a)
+    );
+    assert_eq!(
+        seen_a.tokens(&key).last().cloned().flatten().as_deref(),
+        Some("good"),
+        "{:?}",
+        seen_a.tokens(&key)
+    );
+    close(endpoint);
+    unsafe {
+        wi_relay_free(relay_a);
+        wi_relay_free(relay_b);
+    }
+}
+
+/// An upgrade gate that passes requests presenting `good` and notes every token it judged.
+struct Gate {
+    good: &'static str,
+    judged: Mutex<Vec<Option<String>>>,
+}
+
+impl Gate {
+    fn judged(&self) -> Vec<Option<String>> {
+        self.judged.lock().unwrap().clone()
+    }
+}
+
+unsafe extern "C" fn judge(context: *mut c_void, token: *const c_char) -> bool {
+    let gate = unsafe { &*(context as *const Gate) };
+    let token = (!token.is_null()).then(|| {
+        unsafe { CStr::from_ptr(token) }
+            .to_string_lossy()
+            .into_owned()
+    });
+    let pass = token.as_deref() == Some(gate.good);
+    gate.judged.lock().unwrap().push(token);
+    pass
+}
+
+/// A relay behind a gate passing `good`, admitting whom the gate passes, noting each admission.
+fn gated_relay(good: &'static str) -> (*mut c_void, CString, &'static Gate, &'static Seen) {
+    let gate: &'static Gate = Box::leak(Box::new(Gate {
+        good,
+        judged: Mutex::default(),
+    }));
+    let seen: &'static Seen = Box::leak(Box::default());
+    let (relay, url) = spawn_relay_gated(
+        Access {
+            context: seen as *const Seen as *mut c_void,
+            on_connect: Some(deciding!(note)),
+            on_abandon: None,
+            on_disconnect: None,
+            release: None,
+        },
+        Upgrade {
+            context: gate as *const Gate as *mut c_void,
+            check: Some(judge),
+            release: None,
+        },
+    );
+    (relay, url, gate, seen)
+}
+
+/// The home relay's gate refuses the token, and the request with none: the relay answers 401
+/// before the handshake, so admission never sees the endpoint, and the home's state names the
+/// refusal as a denial. A token the gate passes connects, no denial.
+#[test]
+fn a_gate_refusing_the_token_is_a_denial_the_home_state_names_and_admission_never_sees() {
+    let (relay, url, gate, seen) = gated_relay("good");
+    let (bad, good) = (CString::new("bad").unwrap(), CString::new("good").unwrap());
+    let refused = bind_to(59, &[(&url, Some(&bad))]);
+    let bare = bind_to(60, &[(&url, None)]);
+    for endpoint in [refused, bare] {
+        assert!(
+            eventually(Duration::from_secs(3), || {
+                let state = &relays(endpoint)[0];
+                is_home(state.kind) && state.denied && state.last_error().contains("401")
+            }),
+            "{:?}",
+            relays(endpoint)
+        );
+    }
+    let judged = gate.judged();
+    assert!(judged.contains(&Some("bad".into())), "{judged:?}");
+    assert!(judged.contains(&None), "{judged:?}");
+    assert!(seen.tokens(&key_of(refused)).is_empty());
+    assert!(seen.tokens(&key_of(bare)).is_empty());
+
+    let admitted = bind_to(61, &[(&url, Some(&good))]);
+    assert!(
+        eventually(Duration::from_secs(3), || connected_home(admitted)
+            == Some(reported(&url))),
+        "{:?}",
+        relays(admitted)
+    );
+    assert!(!relays(admitted)[0].denied);
+    assert_eq!(
+        seen.tokens(&key_of(admitted)),
+        vec![Some("good".to_string())]
+    );
+    for endpoint in [refused, bare, admitted] {
+        close(endpoint);
+    }
+    unsafe { wi_relay_free(relay) };
+}
+
+/// The endpoint's only relay, its home, denied its token at the gate and the endpoint waits out a
+/// long backoff; the new token is presented at once and connects.
+#[test]
+fn a_token_replaced_while_a_denied_home_backs_off_connects_at_once() {
+    let (relay, url, gate, _) = gated_relay("good");
+    let (bad, good) = (CString::new("bad").unwrap(), CString::new("good").unwrap());
+    let endpoint = bind_to(62, &[(&url, Some(&bad))]);
+    // As for admission refusals: after the ninth, the redial waits 2.56 s or more.
+    assert!(
+        eventually(Duration::from_secs(10), || gate.judged().len() >= 9),
+        "{} refusals",
+        gate.judged().len()
+    );
+    assert!(relays(endpoint)[0].denied, "{:?}", relays(endpoint));
+
+    let started = Instant::now();
+    ok(call(|cb, cx| unsafe {
+        wi_endpoint_set_auth_token(endpoint, url.as_ptr(), good.as_ptr(), cb, cx)
+    }));
+    assert!(
+        eventually(Duration::from_secs(2), || connected_home(endpoint)
+            == Some(reported(&url))),
+        "not connected {:?} after the token change: {:?}",
+        started.elapsed(),
+        relays(endpoint)
+    );
+    assert_eq!(
+        gate.judged().last().cloned().flatten().as_deref(),
+        Some("good")
+    );
+    assert!(!relays(endpoint)[0].denied);
+    close(endpoint);
+    unsafe { wi_relay_free(relay) };
 }
 
 /// Every interface address of this host.

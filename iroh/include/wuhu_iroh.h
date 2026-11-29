@@ -116,8 +116,10 @@ uint64_t wi_endpoint_bind(const uint8_t secret_key[32], const wi_relay_entry *re
 
 /* Replaces the token presented to `relay_url`, a relay of the endpoint's map; NULL for none. The
  * next connection to that relay presents it, and a dial to it in flight that presents another is
- * restarted by the next wi_endpoint_network_change; a live connection is not touched. This is the
- * only write of the map. OK when the map holds it. ERROR when the URL is not in the map. CLOSED when the endpoint is closed. */
+ * restarted by the next wi_endpoint_network_change; a live connection is not touched. A relay
+ * waiting out a backoff after a failed dial, say one the relay denied, dials again at once. This
+ * is the only write of the map. OK when the map holds it. ERROR when the URL is not in the map.
+ * CLOSED when the endpoint is closed. */
 uint64_t wi_endpoint_set_auth_token(const wi_endpoint *endpoint, const char *relay_url,
                                     const char *auth_token, wi_callback callback, void *context);
 
@@ -179,13 +181,17 @@ typedef enum wi_relay_kind {
 } wi_relay_kind;
 
 /* One relay of the map. url is the whole URL in iroh's form (a trailing slash); last_error is NULL
- * except for WI_RELAY_HOME_CONNECTING (NULL when no attempt failed since it was established), WI_RELAY_HOME_DISCONNECTED
- * and WI_RELAY_FAILED; latency_micros is 0 except for WI_RELAY_REACHABLE. The strings belong to
- * the wi_relays the state came from and live until it is freed. */
+ * except for WI_RELAY_HOME_CONNECTING (NULL when no attempt failed since it was established),
+ * WI_RELAY_HOME_DISCONNECTED and WI_RELAY_FAILED; denied is true when the failure last_error names
+ * is the relay refusing the token presented, by its upgrade gate (401) or its access check, false
+ * otherwise (so always when last_error is NULL); latency_micros is 0 except for
+ * WI_RELAY_REACHABLE. The strings belong to the wi_relays the state came from and live until it is
+ * freed. */
 typedef struct wi_relay_state {
   const char *url;
   wi_relay_kind kind;
   const char *last_error;
+  bool denied;
   uint64_t latency_micros;
 } wi_relay_state;
 
@@ -333,14 +339,32 @@ typedef struct wi_relay_access {
  * admission on_connect was handed. */
 void wi_admission_complete(wi_admission *admission, bool admit);
 
-/* Serves an iroh relay on `address` ("host:port", port 0 picks one): over plain HTTP when both
+/* The relay's upgrade gate, ahead of wi_relay_access: check runs for each relay request (an HTTP
+ * upgrade) before the relay answers it, with the request's bearer token (its Authorization header,
+ * else its `token` query parameter; NUL-terminated and valid during the call) or NULL, and returns
+ * at once whether to go on; false answers 401 with `WWW-Authenticate: Bearer`, and the request
+ * never reaches the handshake or on_connect. It may run concurrently on runtime threads and must
+ * not block. A NULL check admits every request. release(context), which may be NULL, runs once
+ * when the relay is gone. */
+typedef struct wi_relay_upgrade {
+  void *context;
+  bool (*check)(void *context, const char *auth_token);
+  void (*release)(void *context);
+} wi_relay_upgrade;
+
+/* Whether wi_relay_spawn takes `address` as its address to listen on: an IP address and a port
+ * ("ip:port", "[ipv6]:port", a scope id included). It can still fail to bind. */
+bool wi_relay_address_valid(const char *address);
+
+/* Serves an iroh relay on `address` ("ip:port", port 0 picks one): over plain HTTP when both
  * PEM texts are NULL (for a TLS-terminating proxy in front of it), over HTTPS with that
  * certificate chain and key when both are given. With TLS, iroh also keeps a plain listener on
  * 127.0.0.1 with a port of its own that answers only its captive-portal check, never the relay.
- * The relay owns `access` from this call on, failure included. OK: handles[0] is the wi_relay.
- * ERROR: message. */
+ * The relay owns `access` and `upgrade` from this call on, failure included. OK: handles[0] is the
+ * wi_relay. ERROR: message. */
 uint64_t wi_relay_spawn(const char *address, const char *cert_chain_pem, const char *key_pem,
-                        wi_relay_access access, wi_callback callback, void *context);
+                        wi_relay_access access, wi_relay_upgrade upgrade, wi_callback callback,
+                        void *context);
 
 /* The relay's bound address ("ip:port") into `out`; returns its length, 0 when `capacity` is too
  * small. */
