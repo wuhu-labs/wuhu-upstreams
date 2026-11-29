@@ -33,13 +33,4 @@ jobs:
             ~/.cargo/registry
             iroh/target
           key: iroh-${{ matrix.kind }}-${{ hashFiles('iroh/Cargo.lock', 'iroh/rust-toolchain.toml') }}
-      - run: iroh/build.sh ${{ matrix.kind }} dist
-      - name: Checksums
-        working-directory: dist
-        run: shasum -a 256 * | tee SHA256SUMS-${{ matrix.kind }}
-      - uses: actions/upload-artifact@v4
-        with:
-          name: iroh-${{ matrix.kind }}
-          path: dist/*
-          if-no-files-found: error
-          retention-days: 14
+      - run: iroh/build.sh ${{ matrix.kind }}
