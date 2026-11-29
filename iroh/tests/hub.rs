@@ -6,7 +6,10 @@ mod common;
 use std::{
     ffi::{CStr, CString, c_char, c_void},
     ptr,
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+    },
     time::{Duration, Instant},
 };
 
@@ -41,8 +44,16 @@ unsafe extern "C" {
         callback: Callback,
         context: *mut c_void,
     ) -> u64;
-    fn wi_hub_session_pull(session: *const c_void, callback: Callback, context: *mut c_void)
-    -> u64;
+    fn wi_hub_session_try_push(session: *const c_void, bytes: *const u8, len: usize) -> bool;
+    fn wi_hub_session_pull(
+        session: *const c_void,
+        callback: Option<Callback>,
+        context: *mut c_void,
+    ) -> u64;
+    fn wi_hub_session_try_pull(session: *const c_void) -> *mut c_void;
+    fn wi_bytes_data(bytes: *const c_void, len: *mut usize) -> *const u8;
+    fn wi_bytes_is_refusal(bytes: *const c_void) -> bool;
+    fn wi_bytes_free(bytes: *mut c_void);
     fn wi_hub_session_close(session: *const c_void);
     fn wi_hub_session_ended(
         session: *const c_void,
@@ -60,6 +71,14 @@ const REFUSED: u64 = 1;
 const DISCONNECTED: u64 = 2;
 const SHUTDOWN: u64 = 3;
 const FAILED: u64 = 4;
+/// Unread frames a session holds each way.
+const INBOUND_FRAMES: usize = 4;
+const OUTBOUND_FRAMES: usize = 4;
+
+const OK: i32 = 0;
+const FINISHED: i32 = 1;
+const CLOSED: i32 = 4;
+const CANCELLED: i32 = 5;
 
 unsafe extern "C" fn answer(context: *mut c_void, result: *const WiResult) {
     let sender = unsafe { Box::from_raw(context as *mut oneshot::Sender<Done>) };
@@ -69,20 +88,111 @@ unsafe extern "C" fn answer(context: *mut c_void, result: *const WiResult) {
     } else {
         unsafe { std::slice::from_raw_parts(result.bytes, result.len) }.to_vec()
     };
-    let message = if result.message.is_null() {
-        String::new()
-    } else {
-        unsafe { CStr::from_ptr(result.message) }
-            .to_string_lossy()
-            .into_owned()
-    };
     let _ = sender.send(Done {
         status: result.status,
         code: result.code,
         handles: [result.handles[0] as usize, result.handles[1] as usize],
         bytes,
-        message,
+        message: message_of(result),
     });
+}
+
+fn message_of(result: &WiResult) -> String {
+    if result.message.is_null() {
+        String::new()
+    } else {
+        unsafe { CStr::from_ptr(result.message) }
+            .to_string_lossy()
+            .into_owned()
+    }
+}
+
+/// A frame the hub handed out, freed as it drops.
+struct Frame(usize);
+
+// SAFETY: a `wi_bytes` is the caller's alone until it frees it, on whichever thread.
+unsafe impl Send for Frame {}
+
+impl Frame {
+    fn bytes(&self) -> &[u8] {
+        let mut len = 0;
+        let data = unsafe { wi_bytes_data(self.0 as *const c_void, &mut len) };
+        unsafe { std::slice::from_raw_parts(data, len) }
+    }
+
+    fn is_refusal(&self) -> bool {
+        unsafe { wi_bytes_is_refusal(self.0 as *const c_void) }
+    }
+}
+
+impl Drop for Frame {
+    fn drop(&mut self) {
+        unsafe { wi_bytes_free(self.0 as *mut c_void) };
+    }
+}
+
+impl std::fmt::Debug for Frame {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Frame({} bytes)", self.bytes().len())
+    }
+}
+
+/// What a pull answered: OK with its frame, or the status that ended it.
+#[derive(Debug)]
+struct Pulled {
+    status: i32,
+    frame: Option<Frame>,
+}
+
+/// The reply to a pull: a frame whose answer nobody waits for any more drops, so is freed, with
+/// the answer.
+unsafe extern "C" fn pulled(context: *mut c_void, result: *const WiResult) {
+    let sender = unsafe { Box::from_raw(context as *mut oneshot::Sender<Pulled>) };
+    let result = unsafe { &*result };
+    let _ = sender.send(Pulled {
+        status: result.status,
+        frame: (result.status == OK).then(|| Frame(result.handles[0] as usize)),
+    });
+}
+
+/// Starts a pull of `session`: the operation and its answer.
+fn pull(session: usize) -> (u64, oneshot::Receiver<Pulled>) {
+    let (sender, answer) = oneshot::channel();
+    let id = unsafe {
+        wi_hub_session_pull(
+            session as *const c_void,
+            Some(pulled),
+            Box::into_raw(Box::new(sender)) as *mut c_void,
+        )
+    };
+    (id, answer)
+}
+
+/// The next frame of `session`, if the hub hands one over without waiting.
+fn try_pull(session: usize) -> Option<Frame> {
+    let frame = unsafe { wi_hub_session_try_pull(session as *const c_void) } as usize;
+    (frame != 0).then(|| Frame(frame))
+}
+
+fn try_push(session: usize, frame: &[u8]) -> bool {
+    unsafe { wi_hub_session_try_push(session as *const c_void, frame.as_ptr(), frame.len()) }
+}
+
+/// What `answer` gets within `limit`, waited for outside any runtime.
+fn within<T>(limit: Duration, mut answer: oneshot::Receiver<T>) -> Option<T> {
+    let deadline = Instant::now() + limit;
+    loop {
+        match answer.try_recv() {
+            Ok(value) => return Some(value),
+            Err(oneshot::error::TryRecvError::Closed) => panic!("the answer was dropped"),
+            Err(_) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(5)),
+            Err(_) => return None,
+        }
+    }
+}
+
+fn probe(session: usize) -> wuhu_iroh::HubSessionProbe {
+    unsafe { wuhu_iroh::probe_hub_session(session as *const c_void) }
 }
 
 /// An operation of the ABI as a future.
@@ -99,21 +209,92 @@ struct Seen {
     ending: Option<(u64, String)>,
 }
 
-/// One session the acceptor handed to the hub, in the order clients connected.
+/// An acceptor's pull budget without limit.
+const DRAINING: usize = usize::MAX;
+
+/// One session the acceptor handed to the hub, in the order clients connected. The acceptor is
+/// one caller that never overlaps its own calls: one reader hands the client's frames over one
+/// at a time, one writer takes the client's frames one at a time.
 struct Accepted {
     /// The `wi_hub_session`, live until the session has ended.
     session: usize,
     seen: Mutex<Seen>,
-    /// While false the acceptor pulls nothing from the session.
-    draining: watch::Sender<bool>,
+    /// How many more frames the acceptor takes from the session before it waits; `DRAINING`
+    /// without limit.
+    budget: watch::Sender<usize>,
+    /// While false the acceptor hands the session nothing the client sent, not even its close.
+    reading: watch::Sender<bool>,
     /// While false the acceptor writes nothing it pulled, and so pulls nothing more: its write
     /// holds.
     writing: watch::Sender<bool>,
+    /// Frames the acceptor handed over without waiting, and handovers that fell back to a push
+    /// that may wait; frames it took without waiting, and takes that fell back to a pull.
+    pushed: [AtomicUsize; 2],
+    pulled: [AtomicUsize; 2],
+    /// Frames the acceptor took, and how many of them were refusals.
+    took: AtomicUsize,
+    refusals: AtomicUsize,
+    /// The acceptor pulled again once it had written a refusal.
+    pulled_after_refusal: AtomicBool,
+    /// The push (0) and the pull (1) the acceptor waits for, each with how many of the session's
+    /// operations that way had waited when it started.
+    pending: Mutex<[Option<(u64, usize)>; 2]>,
+    /// Pushes and pulls cancelled, each of which the acceptor started again.
+    cancelled: [AtomicUsize; 2],
 }
 
 impl Accepted {
     fn ending(&self) -> Option<(u64, String)> {
         self.seen.lock().unwrap().ending.clone()
+    }
+
+    fn probe(&self) -> wuhu_iroh::HubSessionProbe {
+        probe(self.session)
+    }
+
+    /// The acceptor takes no more frames until `drain` or `allow`.
+    fn pause(&self) {
+        self.budget.send_replace(0);
+    }
+
+    fn drain(&self) {
+        self.budget.send_replace(DRAINING);
+    }
+
+    fn allow(&self, frames: usize) {
+        self.budget.send_replace(frames);
+    }
+
+    /// Cancels the push (`way` 0) or pull (1) the acceptor waits for, once the hub parked it, and
+    /// waits until the acceptor saw it cancelled: how many of the session's operations that way
+    /// had waited by then.
+    fn cancel_waiting(&self, way: usize) -> usize {
+        let before = self.cancelled[way].load(Ordering::SeqCst);
+        let parked = std::cell::Cell::new(None);
+        assert!(
+            eventually(Duration::from_secs(5), || {
+                let pending = self.pending.lock().unwrap()[way];
+                let waited = self.probe().waited[way];
+                parked.set(
+                    pending
+                        .filter(|&(_, at_start)| waited > at_start)
+                        .map(|(id, _)| (id, waited)),
+                );
+                parked.get().is_some()
+            }),
+            "the acceptor's {} waits",
+            ["push", "pull"][way]
+        );
+        let (id, waited) = parked.get().unwrap();
+        unsafe { wi_cancel(id) };
+        assert!(
+            eventually(Duration::from_secs(5), || self.cancelled[way]
+                .load(Ordering::SeqCst)
+                > before),
+            "the acceptor saw its {} cancelled",
+            ["push", "pull"][way]
+        );
+        waited
     }
 }
 
@@ -183,6 +364,8 @@ struct Bridge {
     url: CString,
     admission: Arc<Admission>,
     accepted: Arc<Mutex<Vec<Arc<Accepted>>>>,
+    /// The pull budget each later session's acceptor starts with.
+    budget: Arc<AtomicUsize>,
 }
 
 impl Bridge {
@@ -207,9 +390,11 @@ impl Bridge {
         let url = format!("http://{}", listener.local_addr().unwrap());
         let accepted: Arc<Mutex<Vec<Arc<Accepted>>>> = Default::default();
         let sessions = accepted.clone();
+        let budget = Arc::new(AtomicUsize::new(DRAINING));
+        let budgets = budget.clone();
         runtime.spawn(async move {
             while let Ok((stream, _)) = listener.accept().await {
-                tokio::spawn(serve(stream, hub, sessions.clone()));
+                tokio::spawn(serve(stream, hub, sessions.clone(), budgets.clone()));
             }
         });
         Bridge {
@@ -218,6 +403,7 @@ impl Bridge {
             url: CString::new(url).unwrap(),
             admission,
             accepted,
+            budget,
         }
     }
 
@@ -227,16 +413,7 @@ impl Bridge {
 
     /// The `index`th session the acceptor handed to the hub, once there is one.
     fn session(&self, index: usize) -> Arc<Accepted> {
-        assert!(
-            eventually(Duration::from_secs(5), || self
-                .accepted
-                .lock()
-                .unwrap()
-                .len()
-                > index),
-            "session {index} accepted"
-        );
-        self.accepted.lock().unwrap()[index].clone()
+        accepted_session(&self.accepted, index)
     }
 
     fn sessions(&self) -> usize {
@@ -245,27 +422,55 @@ impl Bridge {
 
     /// A raw relay client of the hub, connected once the handshake and admission are done.
     fn client(&self, seed: u8) -> Client {
-        let tls = rustls::ClientConfig::builder_with_provider(Arc::new(
-            rustls::crypto::ring::default_provider(),
-        ))
-        .with_safe_default_protocol_versions()
-        .unwrap()
-        .with_root_certificates(rustls::RootCertStore::empty())
-        .with_no_client_auth();
-        let url = self
-            .url
-            .to_str()
-            .unwrap()
-            .parse::<iroh::RelayUrl>()
-            .unwrap();
-        self.runtime.block_on(async {
-            ClientBuilder::new(url, SecretKey::from_bytes(&[seed; 32]), DnsResolver::new())
-                .tls_client_config(tls)
-                .connect()
-                .await
-                .expect("the hub admits the client")
+        self.runtime
+            .block_on(connect(&self.url, seed))
+            .expect("the hub admits the client")
+    }
+
+    /// A raw relay client the hub refuses, connecting on a thread of its own until it hears so.
+    fn refused_client(&self, seed: u8) -> std::thread::JoinHandle<()> {
+        let url = self.url.clone();
+        std::thread::spawn(move || {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            let connected = runtime.block_on(async {
+                tokio::time::timeout(Duration::from_secs(10), connect(&url, seed)).await
+            });
+            assert!(
+                !matches!(connected, Ok(Some(_))),
+                "the hub admitted a refused client"
+            );
         })
     }
+}
+
+/// A raw relay client of the hub at `url`, once the handshake and admission are done.
+async fn connect(url: &CString, seed: u8) -> Option<Client> {
+    let tls = rustls::ClientConfig::builder_with_provider(Arc::new(
+        rustls::crypto::ring::default_provider(),
+    ))
+    .with_safe_default_protocol_versions()
+    .unwrap()
+    .with_root_certificates(rustls::RootCertStore::empty())
+    .with_no_client_auth();
+    let url = url.to_str().unwrap().parse::<iroh::RelayUrl>().unwrap();
+    ClientBuilder::new(url, SecretKey::from_bytes(&[seed; 32]), DnsResolver::new())
+        .tls_client_config(tls)
+        .connect()
+        .await
+        .ok()
+}
+
+/// Session `index` of `accepted`, once accepted.
+fn accepted_session(accepted: &Mutex<Vec<Arc<Accepted>>>, index: usize) -> Arc<Accepted> {
+    assert!(
+        eventually(Duration::from_secs(5), || accepted.lock().unwrap().len()
+            > index),
+        "session {index} accepted"
+    );
+    accepted.lock().unwrap()[index].clone()
 }
 
 impl Drop for Bridge {
@@ -300,7 +505,12 @@ fn accept_key(key: &str) -> String {
     data_encoding::BASE64.encode(&sha.digest().bytes())
 }
 
-async fn serve(mut stream: TcpStream, hub: usize, sessions: Arc<Mutex<Vec<Arc<Accepted>>>>) {
+async fn serve(
+    mut stream: TcpStream,
+    hub: usize,
+    sessions: Arc<Mutex<Vec<Arc<Accepted>>>>,
+    budget: Arc<AtomicUsize>,
+) {
     let head = loop {
         let Some(head) = read_head(&mut stream).await else {
             return;
@@ -355,52 +565,80 @@ async fn serve(mut stream: TcpStream, hub: usize, sessions: Arc<Mutex<Vec<Arc<Ac
             authorization: header(&head, "authorization").map(str::to_owned),
             ending: None,
         }),
-        draining: watch::Sender::new(true),
+        budget: watch::Sender::new(budget.load(Ordering::SeqCst)),
+        reading: watch::Sender::new(true),
         writing: watch::Sender::new(true),
+        pushed: Default::default(),
+        pulled: Default::default(),
+        took: Default::default(),
+        refusals: Default::default(),
+        pulled_after_refusal: Default::default(),
+        pending: Default::default(),
+        cancelled: Default::default(),
     });
     sessions.lock().unwrap().push(accepted.clone());
 
     let socket = tokio_websockets::ServerBuilder::new().serve(stream);
     let (mut outgoing, mut incoming) = socket.split();
+    let reader = accepted.clone();
+    let mut reads = accepted.reading.subscribe();
     let reading = tokio::spawn(async move {
-        while let Some(Ok(message)) = incoming.next().await {
+        loop {
+            let next = incoming.next().await;
+            if reads.wait_for(|on| *on).await.is_err() {
+                return;
+            }
+            let Some(Ok(message)) = next else { break };
             if !message.is_binary() {
                 continue;
             }
-            let frame = message.into_payload();
-            let pushed = op(|cb, cx| unsafe {
-                wi_hub_session_push(
-                    session as *const c_void,
-                    frame.as_ptr(),
-                    frame.len(),
-                    cb,
-                    cx,
-                )
-            })
-            .await;
-            if pushed.status != 0 {
+            if !hand_over(&reader, &message.into_payload()).await {
                 return;
             }
         }
         unsafe { wi_hub_session_close(session as *const c_void) };
     });
-    let mut draining = accepted.draining.subscribe();
+    let mut budget = accepted.budget.subscribe();
     let mut writes = accepted.writing.subscribe();
+    let writer = accepted.clone();
     let writing = tokio::spawn(async move {
         loop {
-            if draining.wait_for(|on| *on).await.is_err() {
+            if budget.wait_for(|left| *left > 0).await.map(|_| ()).is_err() {
                 return;
             }
-            let pulled =
-                op(|cb, cx| unsafe { wi_hub_session_pull(session as *const c_void, cb, cx) }).await;
-            if pulled.status != 0 {
-                let _ = outgoing.close().await;
-                return;
+            writer.budget.send_modify(|left| {
+                if *left != DRAINING {
+                    *left -= 1;
+                }
+            });
+            let refused = writer.refusals.load(Ordering::SeqCst) > 0;
+            let fast = try_pull(session);
+            if refused {
+                writer.pulled_after_refusal.store(true, Ordering::SeqCst);
+            }
+            let frame = match fast {
+                Some(frame) => {
+                    writer.pulled[0].fetch_add(1, Ordering::SeqCst);
+                    frame
+                }
+                None => {
+                    writer.pulled[1].fetch_add(1, Ordering::SeqCst);
+                    let Some(frame) = take(&writer).await else {
+                        let _ = outgoing.close().await;
+                        return;
+                    };
+                    frame
+                }
+            };
+            writer.took.fetch_add(1, Ordering::SeqCst);
+            if frame.is_refusal() {
+                writer.refusals.fetch_add(1, Ordering::SeqCst);
             }
             if writes.wait_for(|on| *on).await.is_err() {
                 return;
             }
-            let message = tokio_websockets::Message::binary(Bytes::from(pulled.bytes));
+            let message = tokio_websockets::Message::binary(Bytes::copy_from_slice(frame.bytes()));
+            drop(frame);
             if outgoing.send(message).await.is_err() {
                 unsafe { wi_hub_session_close(session as *const c_void) };
                 return;
@@ -409,12 +647,60 @@ async fn serve(mut stream: TcpStream, hub: usize, sessions: Arc<Mutex<Vec<Arc<Ac
     });
     let ended =
         op(|cb, cx| unsafe { wi_hub_session_ended(session as *const c_void, cb, cx) }).await;
-    assert_eq!(ended.status, 4, "{ended:?}");
+    assert_eq!(ended.status, CLOSED, "{ended:?}");
     accepted.seen.lock().unwrap().ending = Some((ended.code, ended.message));
     let _ = writing.await;
     reading.abort();
     let _ = reading.await;
     unsafe { wi_hub_session_free(session as *mut c_void) };
+}
+
+/// Hands `frame` to the session at once or by a push that may wait, pushed again when cancelled:
+/// false once the session takes no more.
+async fn hand_over(accepted: &Accepted, frame: &[u8]) -> bool {
+    loop {
+        if try_push(accepted.session, frame) {
+            accepted.pushed[0].fetch_add(1, Ordering::SeqCst);
+            return true;
+        }
+        accepted.pushed[1].fetch_add(1, Ordering::SeqCst);
+        let waited = accepted.probe().waited[0];
+        let (sender, answered) = oneshot::channel::<Done>();
+        let id = unsafe {
+            wi_hub_session_push(
+                accepted.session as *const c_void,
+                frame.as_ptr(),
+                frame.len(),
+                answer,
+                Box::into_raw(Box::new(sender)) as *mut c_void,
+            )
+        };
+        accepted.pending.lock().unwrap()[0] = Some((id, waited));
+        let pushed = answered.await.expect("every push calls back");
+        accepted.pending.lock().unwrap()[0] = None;
+        match pushed.status {
+            OK => return true,
+            CANCELLED => accepted.cancelled[0].fetch_add(1, Ordering::SeqCst),
+            _ => return false,
+        };
+    }
+}
+
+/// The session's next frame by a pull that may wait, pulled again when cancelled: None once the
+/// session finished.
+async fn take(accepted: &Accepted) -> Option<Frame> {
+    loop {
+        let waited = accepted.probe().waited[1];
+        let (id, answered) = pull(accepted.session);
+        accepted.pending.lock().unwrap()[1] = Some((id, waited));
+        let pulled = answered.await.expect("every pull calls back");
+        accepted.pending.lock().unwrap()[1] = None;
+        match pulled.status {
+            OK => return pulled.frame,
+            CANCELLED => accepted.cancelled[1].fetch_add(1, Ordering::SeqCst),
+            _ => return None,
+        };
+    }
 }
 
 fn key_of(seed: u8) -> [u8; 32] {
@@ -575,6 +861,11 @@ fn a_refusal_whose_write_holds_ends_failed_at_the_two_second_write_timeout() {
     assert!(
         elapsed >= Duration::from_secs(2) && elapsed < Duration::from_secs(4),
         "ended after {elapsed:?}"
+    );
+    assert_eq!(
+        session.refusals.load(Ordering::SeqCst),
+        1,
+        "the pull in flight took the refusal"
     );
     *bridge.admission.holding.lock().unwrap() = false;
     let endpoint = binding.join().unwrap() as *mut c_void;
@@ -758,18 +1049,24 @@ fn a_session_that_never_answers_the_challenge_ends_failed_at_the_establishment_d
     let bridge = Bridge::new();
     unsafe { wuhu_iroh::set_establish_timeout(bridge.hub(), Duration::from_millis(300)) };
     let started = Instant::now();
-    let raw = unsafe { wi_hub_accept(bridge.hub(), 2, ptr::null(), ptr::null(), ptr::null()) };
-    let challenge = ok(call(|cb, cx| unsafe { wi_hub_session_pull(raw, cb, cx) }));
-    assert!(!challenge.bytes.is_empty(), "the relay sent its challenge");
-    let ended = call(|cb, cx| unsafe { wi_hub_session_ended(raw, cb, cx) });
+    let raw = raw_session(&bridge);
+    assert!(
+        !challenge(raw).bytes().is_empty(),
+        "the relay sent its challenge"
+    );
+    let ended = call(|cb, cx| unsafe { wi_hub_session_ended(raw as *const c_void, cb, cx) });
     let ended = ended
         .recv_timeout(Duration::from_secs(2))
         .expect("the unanswered session ended at its deadline");
-    assert_eq!(ended.status, 4, "{ended:?}");
+    assert_eq!(ended.status, CLOSED, "{ended:?}");
     assert_eq!(ended.code, FAILED, "{ended:?}");
     assert!(ended.message.contains("within 300ms"), "{ended:?}");
     assert!(started.elapsed() >= Duration::from_millis(300));
-    unsafe { wi_hub_session_free(raw) };
+    assert!(
+        !try_push(raw, b"late"),
+        "a session that ended takes no frame without waiting"
+    );
+    unsafe { wi_hub_session_free(raw as *mut c_void) };
 }
 
 #[test]
@@ -844,29 +1141,42 @@ fn a_session_whose_frames_are_not_pulled_ends_failed_at_the_two_second_write_tim
     let held = bridge.client(69);
     let mut sender = bridge.client(70);
     let session = bridge.session(0);
-    session.draining.send_replace(false);
+    session.pause();
     let started = Instant::now();
     for n in 0..8u8 {
         send(&bridge, &mut sender, key_of(69), &[n; 32]);
     }
     round_trip(&bridge, &mut sender);
-    // The relay is stuck writing to the held session, so it reads nothing pushed to it now.
-    let raw = session.session as *const c_void;
-    let first = wait(call(|cb, cx| unsafe {
-        wi_hub_session_push(raw, b"one".as_ptr(), 3, cb, cx)
-    }));
-    assert_eq!(
-        first.status, 0,
-        "the session holds one unread frame: {first:?}"
-    );
-    let second = call(|cb, cx| unsafe { wi_hub_session_push(raw, b"two".as_ptr(), 3, cb, cx) });
+    // The relay reads the held session between its writes until it waits to write past the
+    // frames the session holds unpulled; from then on it reads nothing pushed to it.
     assert!(
-        second.recv_timeout(Duration::from_millis(200)).is_err(),
-        "a second push waits while the first is unread"
+        eventually(Duration::from_secs(5), || {
+            let probe = session.probe();
+            probe.stalled && probe.unpulled == OUTBOUND_FRAMES as u64
+        }),
+        "the relay waits to write past {OUTBOUND_FRAMES} unpulled frames: {} unpulled",
+        session.probe().unpulled
+    );
+    let raw = session.session;
+    for _ in 0..INBOUND_FRAMES {
+        assert!(
+            try_push(raw, b"one"),
+            "the session holds {INBOUND_FRAMES} unread frames"
+        );
+    }
+    assert!(!try_push(raw, b"one"), "and no more");
+    let waited = session.probe().waited[0];
+    let second = call(|cb, cx| unsafe {
+        wi_hub_session_push(raw as *const c_void, b"two".as_ptr(), 3, cb, cx)
+    });
+    assert!(
+        eventually(Duration::from_secs(1), || session.probe().waited[0]
+            > waited),
+        "a push waits while the session is full"
     );
     let second = wait(second);
     assert_eq!(
-        second.status, 4,
+        second.status, CLOSED,
         "the waiting push ends CLOSED with the session: {second:?}"
     );
     assert!(
@@ -895,20 +1205,20 @@ fn packets_past_the_512_deep_queue_of_a_client_that_does_not_pull_are_dropped() 
     let mut held = bridge.client(71);
     let mut sender = bridge.client(72);
     let session = bridge.session(0);
-    session.draining.send_replace(false);
+    session.pause();
     for n in 0..600u16 {
         send(&bridge, &mut sender, key_of(71), &n.to_be_bytes());
     }
     round_trip(&bridge, &mut sender);
-    session.draining.send_replace(true);
+    session.drain();
     let got = received(&bridge, &mut held, Duration::from_millis(500));
     assert!(
         session.ending().is_none(),
         "pulled again within 2 s, the session lives"
     );
     assert!(
-        (512..=515).contains(&got.len()),
-        "the queue's 512, plus what the relay and the session already held: got {}",
+        (512..=514 + OUTBOUND_FRAMES).contains(&got.len()),
+        "the queue's 512, plus what the relay, the session and the acceptor already held: got {}",
         got.len()
     );
     let first: Vec<Vec<u8>> = (0..512u16).map(|n| n.to_be_bytes().to_vec()).collect();
@@ -922,26 +1232,333 @@ fn packets_past_the_512_deep_queue_of_a_client_that_does_not_pull_are_dropped() 
 #[test]
 fn a_closed_session_ends_client_closed_and_its_pull_and_push_end_at_once() {
     let bridge = Bridge::new();
-    let raw = unsafe { wi_hub_accept(bridge.hub(), 2, ptr::null(), ptr::null(), ptr::null()) };
-    let challenge = ok(call(|cb, cx| unsafe { wi_hub_session_pull(raw, cb, cx) }));
+    let raw = raw_session(&bridge);
     assert!(
-        !challenge.bytes.is_empty(),
+        !challenge(raw).bytes().is_empty(),
         "the relay handshake starts with its challenge"
     );
-    let pending = call(|cb, cx| unsafe { wi_hub_session_pull(raw, cb, cx) });
-    unsafe { wi_hub_session_close(raw) };
+    assert!(try_pull(raw).is_none(), "nothing more is queued");
+    let (_, pending) = pull(raw);
+    unsafe { wi_hub_session_close(raw as *const c_void) };
+    let pending = within(Duration::from_secs(5), pending).expect("the pull answered");
     assert_eq!(
-        wait(pending).status,
-        1,
-        "a pending pull is FINISHED by the close"
+        pending.status, FINISHED,
+        "a pending pull is FINISHED by the close: {pending:?}"
     );
-    let ended = ok_or_closed(call(|cb, cx| unsafe { wi_hub_session_ended(raw, cb, cx) }));
+    let ended = ok_or_closed(call(|cb, cx| unsafe {
+        wi_hub_session_ended(raw as *const c_void, cb, cx)
+    }));
     assert_eq!(ended.code, CLIENT_CLOSED, "{ended:?}");
     let pushed = wait(call(|cb, cx| unsafe {
-        wi_hub_session_push(raw, b"late".as_ptr(), 4, cb, cx)
+        wi_hub_session_push(raw as *const c_void, b"late".as_ptr(), 4, cb, cx)
     }));
-    assert_eq!(pushed.status, 4, "{pushed:?}");
-    unsafe { wi_hub_session_free(raw) };
+    assert_eq!(pushed.status, CLOSED, "{pushed:?}");
+    assert!(!try_push(raw, b"late"));
+    unsafe { wi_hub_session_free(raw as *mut c_void) };
+}
+
+#[test]
+fn frames_keep_their_order_whether_handed_over_at_once_after_a_wait_or_after_a_cancel() {
+    let bridge = Bridge::new();
+    let mut receiver = bridge.client(73);
+    let mut sender = bridge.client(74);
+    let (receiving, sending) = (bridge.session(0), bridge.session(1));
+    let count = |counters: &[AtomicUsize; 2]| counters.each_ref().map(|n| n.load(Ordering::SeqCst));
+    let (handshake_pulled, handshake_pushed) = (count(&receiving.pulled), count(&sending.pushed));
+    let sent: Vec<Vec<u8>> = (0..300u16).map(|n| n.to_be_bytes().to_vec()).collect();
+    for datagram in &sent[..100] {
+        send(&bridge, &mut sender, key_of(73), datagram);
+    }
+    let mut got = receive(&bridge, &mut receiver, 100);
+    // Idle, the receiver's acceptor waits in a pull; cancelled, it pulls again.
+    let _ = receiving.cancel_waiting(1);
+    sending.pause();
+    bridge.runtime.block_on(async {
+        for _ in 0..OUTBOUND_FRAMES + 2 {
+            sender
+                .send(ClientToRelayMsg::Ping(*b"blocking"))
+                .await
+                .unwrap();
+        }
+    });
+    // Stuck writing a pong, the relay reads no frame of the sender's: past the session's room the
+    // acceptor's push waits, and cancelled, it hands the same frame over again.
+    for datagram in &sent[100..] {
+        send(&bridge, &mut sender, key_of(73), datagram);
+    }
+    let waited = sending.cancel_waiting(0);
+    assert!(
+        eventually(Duration::from_secs(5), || sending.probe().waited[0]
+            > waited),
+        "the acceptor's push of the same frame waits again"
+    );
+    // Room opens for the push that waits.
+    sending.drain();
+    round_trip(&bridge, &mut sender);
+    got.extend(receive(&bridge, &mut receiver, 200));
+    assert_eq!(got, sent);
+    assert_eq!(receiving.cancelled[1].load(Ordering::SeqCst), 1);
+    assert_eq!(sending.cancelled[0].load(Ordering::SeqCst), 1);
+    let pulled = count(&receiving.pulled)[0] - handshake_pulled[0];
+    assert!(pulled > 0, "the receiver took frames without waiting");
+    assert!(receiving.probe().waited[1] > 0, "and by a pull that waited");
+    let pushed = count(&sending.pushed)[0] - handshake_pushed[0];
+    assert!(pushed > 0, "the sender handed frames over without waiting");
+}
+
+#[test]
+fn a_frame_the_hub_handed_out_outlives_its_session_and_hub_and_is_freed_once() {
+    let bridge = Bridge::new();
+    let raw = raw_session(&bridge);
+    let out = probe(raw).frames_out;
+    let challenge = challenge(raw);
+    let seen = challenge.bytes().to_vec();
+    assert!(!seen.is_empty(), "the relay sent its challenge");
+    assert_eq!(out.load(Ordering::SeqCst), 1);
+    unsafe { wi_hub_session_free(raw as *mut c_void) };
+    ok(call(|cb, cx| unsafe {
+        wi_hub_shutdown(bridge.hub(), cb, cx)
+    }));
+    drop(bridge);
+    assert_eq!(challenge.bytes(), seen);
+    assert!(!challenge.is_refusal());
+    drop(challenge);
+    assert_eq!(out.load(Ordering::SeqCst), 0);
+}
+
+#[test]
+fn a_pull_cancelled_before_a_frame_came_takes_none() {
+    let bridge = Bridge::new();
+    let raw = raw_session(&bridge);
+    let out = probe(raw).frames_out;
+    drop(challenge(raw));
+    let waited = probe(raw).waited[1];
+    let (id, answer) = pull(raw);
+    assert!(
+        eventually(Duration::from_secs(5), || probe(raw).waited[1] > waited),
+        "the pull waits"
+    );
+    unsafe { wi_cancel(id) };
+    let answer = within(Duration::from_secs(5), answer).expect("the pull answered");
+    assert_eq!(answer.status, CANCELLED, "{answer:?}");
+    assert!(answer.frame.is_none());
+    assert_eq!(probe(raw).taken, 1, "only the challenge was taken");
+    assert_eq!(out.load(Ordering::SeqCst), 0);
+    unsafe { wi_hub_session_free(raw as *mut c_void) };
+}
+
+#[test]
+fn a_frame_pulled_for_an_answer_nobody_waits_for_is_freed() {
+    let bridge = Bridge::new();
+    let raw = raw_session(&bridge);
+    let out = probe(raw).frames_out;
+    let (_, answer) = pull(raw);
+    drop(answer);
+    assert!(
+        eventually(Duration::from_secs(5), || probe(raw).taken == 1
+            && out.load(Ordering::SeqCst) == 0),
+        "the challenge was taken and freed: {} taken, {} out",
+        probe(raw).taken,
+        out.load(Ordering::SeqCst)
+    );
+    unsafe { wi_hub_session_free(raw as *mut c_void) };
+}
+
+#[test]
+fn a_pull_cancelled_as_its_frame_comes_hands_the_frame_over_or_leaves_it_queued() {
+    let bridge = Bridge::new();
+    let mut outcomes = [0usize; 2];
+    for attempt in 0..400u32 {
+        let raw = raw_session(&bridge);
+        let out = probe(raw).frames_out;
+        let (id, answer) = pull(raw);
+        // The relay writes the challenge as soon as the session starts: the cancel lands before,
+        // during or after its handoff.
+        let spin = Instant::now();
+        while spin.elapsed() < Duration::from_micros(u64::from(attempt % 40) * 5) {
+            std::hint::spin_loop();
+        }
+        unsafe { wi_cancel(id) };
+        let answer = within(Duration::from_secs(5), answer).expect("the pull answered");
+        match answer.status {
+            OK => {
+                outcomes[0] += 1;
+                assert!(!answer.frame.expect("a frame").bytes().is_empty());
+            }
+            CANCELLED => {
+                outcomes[1] += 1;
+                assert!(answer.frame.is_none());
+                assert!(
+                    !challenge(raw).bytes().is_empty(),
+                    "the challenge stayed queued"
+                );
+            }
+            other => panic!("the pull ended {other}"),
+        }
+        assert_eq!(probe(raw).taken, 1, "the challenge was taken once");
+        assert_eq!(out.load(Ordering::SeqCst), 0, "and freed once");
+        unsafe { wi_hub_session_free(raw as *mut c_void) };
+    }
+    eprintln!("handed over {}, cancelled {}", outcomes[0], outcomes[1]);
+}
+
+#[test]
+fn a_close_drops_the_frames_queued_and_no_pull_hands_them_out() {
+    let bridge = Bridge::new();
+    let raw = raw_session(&bridge);
+    let out = probe(raw).frames_out;
+    assert!(
+        eventually(Duration::from_secs(5), || probe(raw).unpulled == 1),
+        "the challenge is queued"
+    );
+    unsafe { wi_hub_session_close(raw as *const c_void) };
+    assert!(
+        try_pull(raw).is_none(),
+        "a closed session hands nothing out"
+    );
+    let (_, answer) = pull(raw);
+    let answer = within(Duration::from_secs(5), answer).expect("the pull answered");
+    assert_eq!(answer.status, FINISHED, "{answer:?}");
+    assert_eq!(probe(raw).taken, 0);
+    assert_eq!(out.load(Ordering::SeqCst), 0);
+    unsafe { wi_hub_session_free(raw as *mut c_void) };
+}
+
+#[test]
+fn a_pull_without_a_callback_takes_no_frame() {
+    let bridge = Bridge::new();
+    let raw = raw_session(&bridge);
+    assert!(
+        eventually(Duration::from_secs(5), || probe(raw).unpulled == 1),
+        "the challenge is queued"
+    );
+    unsafe { wi_hub_session_pull(raw as *const c_void, None, ptr::null_mut()) };
+    assert_eq!(probe(raw).taken, 0);
+    assert!(
+        !challenge(raw).bytes().is_empty(),
+        "the next pull takes the challenge"
+    );
+    unsafe { wi_hub_session_free(raw as *mut c_void) };
+}
+
+#[test]
+fn a_refusal_taken_by_a_pull_begun_after_it_was_queued_ends_failed_while_its_write_holds() {
+    let bridge = Bridge::new();
+    bridge.admission.refused.lock().unwrap().push(key_of(77));
+    // The acceptor takes the challenge, then nothing until the refusal is queued.
+    bridge.budget.store(1, Ordering::SeqCst);
+    let accepted = bridge.accepted.clone();
+    let (hooked, ran) = std::sync::mpsc::channel();
+    let hook = move || {
+        let session = accepted_session(&accepted, 0);
+        session.writing.send_replace(false);
+        session.allow(1);
+        // Off the hub's worker, whose tasks the session's task would otherwise hold up.
+        let took = tokio::task::block_in_place(|| {
+            eventually(Duration::from_secs(5), || {
+                session.took.load(Ordering::SeqCst) == 2
+                    && session.refusals.load(Ordering::SeqCst) == 1
+            })
+        });
+        let _ = hooked.send(took);
+    };
+    unsafe { wuhu_iroh::while_refusing(bridge.hub(), Box::new(hook)) };
+    let client = bridge.refused_client(77);
+    assert!(
+        ran.recv_timeout(Duration::from_secs(10)).unwrap(),
+        "a pull begun once the refusal was queued took it"
+    );
+    let session = bridge.session(0);
+    assert!(
+        eventually(Duration::from_secs(4), || session.ending().is_some()),
+        "the refused session ended"
+    );
+    let (code, message) = session.ending().unwrap();
+    assert_eq!(
+        code, FAILED,
+        "a refusal whose write holds ended {code}: {message}"
+    );
+    assert!(message.contains("2 s"), "{message}");
+    session.writing.send_replace(true);
+    client.join().unwrap();
+}
+
+#[test]
+fn a_refusal_ends_refused_once_the_caller_pulls_again_after_the_pull_that_took_it() {
+    let bridge = Bridge::new();
+    bridge.admission.refused.lock().unwrap().push(key_of(78));
+    // The acceptor takes the challenge, then nothing until the refusal is queued.
+    bridge.budget.store(1, Ordering::SeqCst);
+    let accepted = bridge.accepted.clone();
+    let (hooked, ran) = std::sync::mpsc::channel();
+    let hook = move || {
+        let session = accepted_session(&accepted, 0);
+        // Queued but not yet noted as the refusal, it is taken by a pull begun after, written, and
+        // the acceptor pulls again; the client's close that follows waits.
+        session.reading.send_replace(false);
+        session.drain();
+        // Off the hub's worker, whose tasks the session's task would otherwise hold up.
+        let again = tokio::task::block_in_place(|| {
+            eventually(Duration::from_secs(5), || {
+                session.pulled_after_refusal.load(Ordering::SeqCst)
+            })
+        });
+        let _ = hooked.send(again);
+    };
+    unsafe { wuhu_iroh::while_refusing(bridge.hub(), Box::new(hook)) };
+    let client = bridge.refused_client(78);
+    assert!(
+        ran.recv_timeout(Duration::from_secs(10)).unwrap(),
+        "the acceptor took the refusal and pulled again"
+    );
+    let noted = Instant::now();
+    let session = bridge.session(0);
+    assert!(
+        eventually(Duration::from_secs(4), || session.ending().is_some()),
+        "the refused session ended"
+    );
+    let (code, message) = session.ending().unwrap();
+    assert_eq!(code, REFUSED, "{message}");
+    session.reading.send_replace(true);
+    assert!(
+        noted.elapsed() < Duration::from_secs(1),
+        "at once, not at the write timeout: {:?}",
+        noted.elapsed()
+    );
+    client.join().unwrap();
+}
+
+/// A session the test drives itself through the ABI, no client behind it.
+fn raw_session(bridge: &Bridge) -> usize {
+    let raw = unsafe { wi_hub_accept(bridge.hub(), 2, ptr::null(), ptr::null(), ptr::null()) };
+    assert!(!raw.is_null());
+    raw as usize
+}
+
+/// The relay's challenge, the first frame of a session.
+fn challenge(session: usize) -> Frame {
+    let (_, answer) = pull(session);
+    let pulled = within(Duration::from_secs(5), answer).expect("the pull answered");
+    assert_eq!(pulled.status, OK, "{pulled:?}");
+    pulled.frame.expect("a frame")
+}
+
+/// The first `count` datagrams `client` receives, within 5 s.
+fn receive(bridge: &Bridge, client: &mut Client, count: usize) -> Vec<Vec<u8>> {
+    bridge.runtime.block_on(async {
+        let mut got = Vec::new();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while got.len() < count {
+            match tokio::time::timeout_at(deadline, client.next()).await {
+                Ok(Some(Ok(RelayToClientMsg::Datagrams { datagrams, .. }))) => {
+                    got.push(datagrams.contents.to_vec())
+                }
+                Ok(Some(Ok(_))) => {}
+                _ => break,
+            }
+        }
+        got
+    })
 }
 
 #[test]

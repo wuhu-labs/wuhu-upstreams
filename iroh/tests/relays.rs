@@ -829,6 +829,89 @@ fn a_token_replaced_while_a_failed_relay_backs_off_is_presented_at_once() {
     }
 }
 
+/// The token a failed relay's backoff began with, set again, changes nothing: no dial before the
+/// backoff ends, and the backoff's one immediate retry is still there for a token that differs.
+#[test]
+fn the_installed_token_set_again_leaves_a_failed_relays_backoff_alone() {
+    let (relay_a, url_a, seen_a) = door_relay(good_token_only);
+    let (relay_b, direct_b) = spawn_relay();
+    let url_b = slow_proxy(&direct_b);
+    let bad = CString::new("bad").unwrap();
+    let good = CString::new("good").unwrap();
+    let endpoint = bind_to(75, &[(&url_a, Some(&bad)), (&url_b, None)]);
+    let key = key_of(endpoint);
+    assert!(
+        eventually(Duration::from_secs(6), || connected_home(endpoint)
+            == Some(reported(&url_b))),
+        "{:?}",
+        relays(endpoint)
+    );
+    // After the ninth refusal iroh waits 2.56 s or more before it dials A again.
+    assert!(
+        eventually(Duration::from_secs(10), || seen_a.tokens(&key).len() >= 9),
+        "{} refusals",
+        seen_a.tokens(&key).len()
+    );
+    let refusals = seen_a.tokens(&key).len();
+    // The relay notes the refusal before the endpoint hears it, and iroh publishes nothing per
+    // failed dial: the test leaves the refusal half a second to land, well inside the backoff.
+    std::thread::sleep(Duration::from_millis(500));
+
+    ok(call(|cb, cx| unsafe {
+        wi_endpoint_set_auth_token(endpoint, url_a.as_ptr(), bad.as_ptr(), cb, cx)
+    }));
+    ok(call(|cb, cx| unsafe {
+        wi_endpoint_set_auth_token(endpoint, url_a.as_ptr(), good.as_ptr(), cb, cx)
+    }));
+    assert!(
+        eventually(Duration::from_secs(1), || seen_a.tokens(&key).len()
+            > refusals),
+        "a token that differs is presented at once"
+    );
+    assert_eq!(
+        seen_a.tokens(&key)[refusals].as_deref(),
+        Some("good"),
+        "the token set again dialled nothing"
+    );
+    assert!(
+        eventually(Duration::from_secs(5), || state_of(endpoint, &url_a).kind
+            == REACHABLE),
+        "{:?}",
+        state_of(endpoint, &url_a)
+    );
+    close(endpoint);
+    unsafe {
+        wi_relay_free(relay_a);
+        wi_relay_free(relay_b);
+    }
+}
+
+/// Two calls setting one new token at once replace it once: only the first asks the relay's
+/// actor for a retry, so the second cannot spend the backoff's immediate dial.
+#[test]
+fn two_calls_setting_one_new_token_at_once_retry_once() {
+    let (relay, url) = spawn_relay();
+    let endpoint = bind_to(79, &[(&url, None)]);
+    // Each call dwells between reading the token installed and replacing it.
+    let dwell: std::sync::Arc<dyn Fn() + Send + Sync> =
+        std::sync::Arc::new(|| std::thread::sleep(Duration::from_millis(50)));
+    unsafe { wuhu_iroh::while_setting_token(endpoint, dwell) };
+    let token = CString::new("new").unwrap();
+    let calls: Vec<_> = (0..2)
+        .map(|_| {
+            call(|cb, cx| unsafe {
+                wi_endpoint_set_auth_token(endpoint, url.as_ptr(), token.as_ptr(), cb, cx)
+            })
+        })
+        .collect();
+    for done in calls {
+        ok(done);
+    }
+    assert_eq!(unsafe { wuhu_iroh::token_retries(endpoint) }, 1);
+    close(endpoint);
+    unsafe { wi_relay_free(relay) };
+}
+
 /// An upgrade gate that passes requests presenting `good` and notes every token it judged.
 struct Gate {
     good: &'static str,

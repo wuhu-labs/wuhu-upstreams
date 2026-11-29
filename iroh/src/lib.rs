@@ -32,3 +32,19 @@ pub use hub::while_disconnecting;
 /// `wi_hub`) has to finish its relay handshake and admission, 30 s otherwise.
 #[cfg(feature = "test-hooks")]
 pub use hub::set_establish_timeout;
+
+/// For the crate's own tests (the `test-hooks` feature): the next refusal of `hub` (a `wi_hub`)
+/// runs `hook` once, on the session's task, after the refusal is queued for the caller to pull
+/// and before the hub notes which frame it is.
+#[cfg(feature = "test-hooks")]
+pub use hub::while_refusing;
+
+/// For the crate's own tests (the `test-hooks` feature): what a `wi_hub_session` holds and did.
+#[cfg(feature = "test-hooks")]
+pub use hub::{HubSessionProbe, probe_hub_session};
+
+/// For the crate's own tests (the `test-hooks` feature): every later `wi_endpoint_set_auth_token`
+/// of `endpoint` (a `wi_endpoint`) runs `hook` after it read the token installed and before it
+/// decides; and how many retries those calls asked of the relay actors.
+#[cfg(feature = "test-hooks")]
+pub use endpoint::{token_retries, while_setting_token};

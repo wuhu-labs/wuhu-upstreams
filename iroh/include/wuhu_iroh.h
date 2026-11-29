@@ -117,8 +117,9 @@ uint64_t wi_endpoint_bind(const uint8_t secret_key[32], const wi_relay_entry *re
 /* Replaces the token presented to `relay_url`, a relay of the endpoint's map; NULL for none. The
  * next connection to that relay presents it, and a dial to it in flight that presents another is
  * restarted by the next wi_endpoint_network_change; a live connection is not touched. A relay
- * waiting out a backoff after a failed dial, say one the relay denied, dials again at once. This
- * is the only write of the map. OK when the map holds it. ERROR when the URL is not in the map.
+ * waiting out a backoff after a failed dial, say one the relay denied, dials again at once; the
+ * token the map holds already changes nothing, a backoff included. This is the only write of the
+ * map. OK when the map holds it. ERROR when the URL is not in the map.
  * CLOSED when the endpoint is closed. */
 uint64_t wi_endpoint_set_auth_token(const wi_endpoint *endpoint, const char *relay_url,
                                     const char *auth_token, wi_callback callback, void *context);
@@ -395,8 +396,8 @@ typedef struct wi_hub_session wi_hub_session;
 typedef enum wi_hub_ending {
   /* The client closed its side (wi_hub_session_close, or wi_hub_session_free). */
   WI_HUB_CLIENT_CLOSED = 0,
-  /* Admission refused the client, and the refusal went out: the caller pulled again after it
-   * took the refusal, so its write of it returned. */
+  /* Admission refused the client, and the refusal went out: the caller pulled again after the
+   * pull that took the refusal returned, so its write of it returned (wi_bytes_is_refusal). */
   WI_HUB_REFUSED = 1,
   /* wi_hub_disconnect named the client's key. */
   WI_HUB_DISCONNECTED = 2,
@@ -425,18 +426,52 @@ wi_hub_session *wi_hub_accept(const wi_hub *hub, uint32_t version, const char *c
                               const char *authorization, const char *query);
 
 /* Hands the session one frame the client sent, copied before the call returns. OK once the
- * session holds it: a session holds one unread frame, so a push waits while the one before it is
+ * session holds it: a session holds 4 unread frames, so a push waits while 4 before it are
  * unread, and the client's socket is read no faster than the relay reads frames. CLOSED once the
- * session has ended, the frame dropped; message says why. One pending push per session. */
+ * session has ended, the frame dropped; message says why. One push at a time per session,
+ * wi_hub_session_try_push included. */
 uint64_t wi_hub_session_push(const wi_hub_session *session, const uint8_t *bytes, size_t len,
                              wi_callback callback, void *context);
 
-/* The next frame for the client: OK with bytes and len. The relay keeps up to 512 packets queued
- * for a client and drops those that arrive while the queue is full (QUIC above retransmits); a
- * frame the caller has not pulled holds the relay's next write, and a write held 2 s ends the
- * session WI_HUB_FAILED. FINISHED once the session has ended and its frames were pulled, at once
- * after wi_hub_session_close. One pending pull per session. */
+/* wi_hub_session_push without waiting: true once the session holds the frame, copied; false,
+ * holding nothing, when it holds as many unread frames as it takes or has ended or been closed,
+ * and then wi_hub_session_push waits for room or says why. Unlike an operation already started,
+ * a synchronous call on a session (this, wi_hub_session_try_pull, wi_hub_session_close) needs
+ * its handle live until it returns. */
+bool wi_hub_session_try_push(const wi_hub_session *session, const uint8_t *bytes, size_t len);
+
+/* A frame the hub hands the caller: its bytes stay valid until wi_bytes_free, whatever happens
+ * to the session and hub. */
+typedef struct wi_bytes wi_bytes;
+
+/* The frame's first byte; `len` takes its length. */
+const uint8_t *wi_bytes_data(const wi_bytes *bytes, size_t *len);
+
+/* True for admission's refusal, the session's last frame. The session ends WI_HUB_REFUSED only
+ * once the caller pulls again after taking it, and WI_HUB_FAILED if it does not within 2 s, so a
+ * caller whose sends may return before the transport wrote them writes this one through before
+ * it pulls again. */
+bool wi_bytes_is_refusal(const wi_bytes *bytes);
+
+void wi_bytes_free(wi_bytes *bytes);
+
+/* The next frame for the client: OK with handles[0] its wi_bytes. The relay keeps up to 512
+ * packets queued for a client and drops those that arrive while the queue is full (QUIC above
+ * retransmits); past them a session holds 4 unpulled frames, which hold the relay's next write,
+ * and a write held 2 s ends the session WI_HUB_FAILED. FINISHED once the session has ended and its
+ * frames were pulled, at once after wi_hub_session_close, frames queued or not. One pull at a time
+ * per session, wi_hub_session_try_pull included. `callback` must not be NULL: a pull without one
+ * takes no frame. */
 uint64_t wi_hub_session_pull(const wi_hub_session *session, wi_callback callback, void *context);
+
+/* wi_hub_session_pull without waiting: the next frame, or NULL, and then wi_hub_session_pull
+ * waits for it or says the session finished. It waits neither for a frame nor for one the relay
+ * is still queueing, and takes only locks held for a few instructions: the session's count of
+ * pulls, which pulls and admission update and hold across nothing else, and, to give back the
+ * slot of the frame it takes, the queue's list of writers waiting for room. NULL whenever the session was
+ * closed, frames queued or not; otherwise a frame the relay wrote may still be NULL for a moment,
+ * until wi_hub_session_pull has it. */
+wi_bytes *wi_hub_session_try_pull(const wi_hub_session *session);
 
 /* The client's socket is closed both ways: the session ends WI_HUB_CLIENT_CLOSED unless it ended
  * already, and pending and later pushes and pulls end at once. */
