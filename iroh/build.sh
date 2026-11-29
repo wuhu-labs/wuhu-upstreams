@@ -4,7 +4,7 @@
 # for every target Wuhu ships; it packages nothing. The archives Wuhu links come from
 # github.com/wuhu-labs/loro-upstreams' rust-ffi, which builds this crate at a pinned commit.
 #
-#   iroh/build.sh apple   arm64 macOS, iOS, visionOS and both simulators (macOS, Xcode)
+#   iroh/build.sh apple   arm64 macOS, iOS and the iOS simulator (macOS, Xcode)
 #   iroh/build.sh linux   the ABI tests, then native x86_64 Linux (glibc)
 set -eu
 
@@ -21,8 +21,7 @@ case "$kind" in
 apple)
   # The floors of wuhu-rust-ffi; clang refuses a compile that finds two platforms' variables.
   for t in aarch64-apple-darwin:MACOSX_DEPLOYMENT_TARGET=15.0 aarch64-apple-ios:IPHONEOS_DEPLOYMENT_TARGET=18.0 \
-    aarch64-apple-ios-sim:IPHONEOS_DEPLOYMENT_TARGET=18.0 aarch64-apple-visionos:XROS_DEPLOYMENT_TARGET=2.0 \
-    aarch64-apple-visionos-sim:XROS_DEPLOYMENT_TARGET=2.0; do
+    aarch64-apple-ios-sim:IPHONEOS_DEPLOYMENT_TARGET=18.0; do
     rustup target add "${t%%:*}"
     (export "${t#*:}" && build "${t%%:*}")
   done
