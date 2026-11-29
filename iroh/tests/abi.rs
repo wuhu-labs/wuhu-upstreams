@@ -344,6 +344,7 @@ fn a_relay_with_its_own_certificate_serves_https_on_its_address() {
             cert.as_ptr(),
             key.as_ptr(),
             access,
+            Upgrade::none(),
             cb,
             cx,
         )
@@ -389,8 +390,112 @@ fn a_relay_with_its_own_certificate_serves_https_on_its_address() {
             on_disconnect: None,
             release: None,
         };
-        wi_relay_spawn(address.as_ptr(), cert.as_ptr(), ptr::null(), access, cb, cx)
+        wi_relay_spawn(
+            address.as_ptr(),
+            cert.as_ptr(),
+            ptr::null(),
+            access,
+            Upgrade::none(),
+            cb,
+            cx,
+        )
     }));
     assert_eq!(missing.status, 6, "a chain without its key is refused");
     unsafe { wi_relay_free(relay) };
+}
+
+#[test]
+fn a_relay_listens_on_an_ip_address_and_port_only() {
+    let valid = |address: &str| {
+        let address = CString::new(address).unwrap();
+        unsafe { wi_relay_address_valid(address.as_ptr()) }
+    };
+    for address in [
+        "127.0.0.1:0",
+        "0.0.0.0:8450",
+        "[::]:8450",
+        "[fe80::1%2]:8450",
+    ] {
+        assert!(valid(address), "{address}");
+    }
+    for address in [
+        "[:::]:8450",
+        "localhost:8450",
+        "127.0.0.1",
+        ":8450",
+        "",
+        "127.0.0.1:70000",
+    ] {
+        assert!(!valid(address), "{address}");
+    }
+    assert!(!unsafe { wi_relay_address_valid(ptr::null()) });
+}
+
+static UPGRADE_RELEASES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+unsafe extern "C" fn count_upgrade_release(_: *mut c_void) {
+    UPGRADE_RELEASES.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+}
+
+unsafe extern "C" fn pass(_: *mut c_void, _: *const c_char) -> bool {
+    true
+}
+
+/// The relay owns its upgrade gate: freed, it releases the gate's context exactly once, and a
+/// relay whose spawn failed releases it too.
+#[test]
+fn a_relay_releases_its_upgrade_gate_once_when_it_is_gone_or_never_ran() {
+    use std::sync::atomic::Ordering::SeqCst;
+    let gate = || Upgrade {
+        context: ptr::null_mut(),
+        check: Some(pass),
+        release: Some(count_upgrade_release),
+    };
+    let access = || Access {
+        context: ptr::null_mut(),
+        on_connect: None,
+        on_abandon: None,
+        on_disconnect: None,
+        release: None,
+    };
+    let (relay, _) = spawn_relay_gated(access(), gate());
+    std::thread::sleep(Duration::from_millis(100));
+    assert_eq!(
+        UPGRADE_RELEASES.load(SeqCst),
+        0,
+        "released while the relay runs"
+    );
+    unsafe { wi_relay_free(relay) };
+    assert!(
+        eventually(Duration::from_secs(3), || UPGRADE_RELEASES.load(SeqCst)
+            == 1),
+        "{} releases after the free",
+        UPGRADE_RELEASES.load(SeqCst)
+    );
+
+    let address = CString::new("[:::]:8450").unwrap();
+    let refused = wait(call(|cb, cx| unsafe {
+        wi_relay_spawn(
+            address.as_ptr(),
+            ptr::null(),
+            ptr::null(),
+            access(),
+            gate(),
+            cb,
+            cx,
+        )
+    }));
+    assert_eq!(refused.status, 6, "an address that is none is refused");
+    assert!(
+        eventually(Duration::from_secs(3), || UPGRADE_RELEASES.load(SeqCst)
+            == 2),
+        "{} releases after the refusal",
+        UPGRADE_RELEASES.load(SeqCst)
+    );
+    std::thread::sleep(Duration::from_millis(100));
+    assert_eq!(
+        UPGRADE_RELEASES.load(SeqCst),
+        2,
+        "each gate is released once"
+    );
 }

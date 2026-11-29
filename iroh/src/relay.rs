@@ -33,6 +33,32 @@ pub struct wi_relay_access {
     release: Option<unsafe extern "C" fn(*mut c_void)>,
 }
 
+/// The upgrade gate: `check` judges a relay request's bearer token (null when it has none)
+/// before the server answers the request; false refuses it with 401. A null `check` admits
+/// every request.
+#[repr(C)]
+#[allow(non_camel_case_types)]
+pub struct wi_relay_upgrade {
+    context: *mut c_void,
+    check: Option<unsafe extern "C" fn(*mut c_void, *const c_char) -> bool>,
+    release: Option<unsafe extern "C" fn(*mut c_void)>,
+}
+
+#[derive(Debug)]
+struct CallerUpgrade {
+    context: usize,
+    check: Option<unsafe extern "C" fn(*mut c_void, *const c_char) -> bool>,
+    release: Option<unsafe extern "C" fn(*mut c_void)>,
+}
+
+impl Drop for CallerUpgrade {
+    fn drop(&mut self) {
+        if let Some(release) = self.release {
+            unsafe { release(self.context as *mut c_void) };
+        }
+    }
+}
+
 #[derive(Debug)]
 pub(crate) struct CallerAccess {
     context: usize,
@@ -40,6 +66,7 @@ pub(crate) struct CallerAccess {
     on_abandon: Option<unsafe extern "C" fn(*mut c_void, u64)>,
     on_disconnect: Option<unsafe extern "C" fn(*mut c_void, *const u8, u64)>,
     release: Option<unsafe extern "C" fn(*mut c_void)>,
+    upgrade: Option<CallerUpgrade>,
 }
 
 impl CallerAccess {
@@ -50,7 +77,17 @@ impl CallerAccess {
             on_abandon: access.on_abandon,
             on_disconnect: access.on_disconnect,
             release: access.release,
+            upgrade: None,
         }
+    }
+
+    fn with_upgrade(mut self, upgrade: wi_relay_upgrade) -> Self {
+        self.upgrade = Some(CallerUpgrade {
+            context: upgrade.context as usize,
+            check: upgrade.check,
+            release: upgrade.release,
+        });
+        self
     }
 }
 
@@ -119,6 +156,23 @@ impl AccessControl for CallerAccess {
         }
     }
 
+    fn on_upgrade(&self, bearer: Option<&str>) -> Access {
+        let Some(upgrade) = &self.upgrade else {
+            return Access::Allow;
+        };
+        let Some(check) = upgrade.check else {
+            return Access::Allow;
+        };
+        // As in `on_connect`: a token with a NUL in it is no token.
+        let token = bearer.and_then(|token| CString::new(token).ok());
+        let token = token.as_ref().map_or(ptr::null(), |token| token.as_ptr());
+        if unsafe { check(upgrade.context as *mut c_void, token) } {
+            Access::Allow
+        } else {
+            Access::Deny { reason: None }
+        }
+    }
+
     fn on_disconnect(&self, endpoint_id: PublicKey, connection_id: ConnectionId) {
         if let Some(on_disconnect) = self.on_disconnect {
             let key = *endpoint_id.as_bytes();
@@ -178,10 +232,11 @@ pub unsafe extern "C" fn wi_relay_spawn(
     cert_chain_pem: *const c_char,
     key_pem: *const c_char,
     access: wi_relay_access,
+    upgrade: wi_relay_upgrade,
     callback: wi_callback,
     context: *mut c_void,
 ) -> u64 {
-    let access = CallerAccess::new(access);
+    let access = CallerAccess::new(access).with_upgrade(upgrade);
     let address = unsafe { text(address) };
     let pem = unsafe { (text(cert_chain_pem), text(key_pem)) };
     spawn(callback, context, async move {
@@ -233,6 +288,15 @@ pub unsafe extern "C" fn wi_relay_spawn(
             }
             Err(e) => Outcome::error(e),
         }
+    })
+}
+
+/// Whether `wi_relay_spawn` takes `address` as its address to listen on, an IP address and a
+/// port; it can still fail to bind it.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn wi_relay_address_valid(address: *const c_char) -> bool {
+    guard(false, || {
+        unsafe { text(address) }.is_some_and(|address| address.parse::<SocketAddr>().is_ok())
     })
 }
 
