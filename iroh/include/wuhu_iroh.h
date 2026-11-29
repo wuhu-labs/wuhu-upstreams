@@ -114,6 +114,28 @@ uint64_t wi_endpoint_bind(const uint8_t secret_key[32], const wi_relay_entry *re
                           size_t relay_count, bool relay_only, const uint8_t *alpn,
                           size_t alpn_len, wi_callback callback, void *context);
 
+/* What a peer may hold on any one connection of an endpoint, dialled or accepted.
+ * max_bidi_streams is the bidirectional streams it may have open at once (at least 1): the next
+ * waits in the peer's wi_connection_open for new credit, which the endpoint sends once more than
+ * an eighth of max_bidi_streams have ended both ways (13 at 100, 129 at 1024). receive_window is
+ * the bytes it may have sent on all its streams that the endpoint has not yet handed to a read,
+ * 0 for no bound. Each stream also holds at most 1.25 MB unread, and a peer may open 100
+ * unidirectional streams, which nothing here reads, so a connection holds at most
+ * min(receive_window, (max_bidi_streams + 100) x 1.25 MB) unread: 250 MB at 100 streams and
+ * 1.4 GB at 1024 without a receive_window. Nothing here bounds a peer's connections.
+ * wi_endpoint_bind binds with { 100, 0 }. */
+typedef struct wi_endpoint_options {
+  uint32_t max_bidi_streams;
+  uint64_t receive_window;
+} wi_endpoint_options;
+
+/* wi_endpoint_bind with `options` (copied before return). ERROR when max_bidi_streams is 0 or
+ * receive_window is past 2^62 - 1. */
+uint64_t wi_endpoint_bind_with(const uint8_t secret_key[32], const wi_relay_entry *relays,
+                               size_t relay_count, bool relay_only, const uint8_t *alpn,
+                               size_t alpn_len, const wi_endpoint_options *options,
+                               wi_callback callback, void *context);
+
 /* Replaces the token presented to `relay_url`, a relay of the endpoint's map; NULL for none. The
  * next connection to that relay presents it, and a dial to it in flight that presents another is
  * restarted by the next wi_endpoint_network_change; a live connection is not touched. A relay

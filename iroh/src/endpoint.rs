@@ -14,7 +14,9 @@ use futures_util::StreamExt;
 use iroh::{
     Endpoint, EndpointAddr, PublicKey, RelayConfig, RelayMap, RelayMode, RelayUrl, SecretKey,
     Watcher,
-    endpoint::{Connection, ConnectionError, PortmapperConfig, VarInt, presets},
+    endpoint::{
+        Connection, ConnectionError, PortmapperConfig, QuicTransportConfig, VarInt, presets,
+    },
 };
 
 #[allow(non_camel_case_types)]
@@ -113,6 +115,36 @@ fn relay_config(url: RelayUrl, auth_token: Option<String>) -> Arc<RelayConfig> {
     Arc::new(config)
 }
 
+#[repr(C)]
+#[derive(Clone, Copy)]
+#[allow(non_camel_case_types)]
+pub struct wi_endpoint_options {
+    max_bidi_streams: u32,
+    receive_window: u64,
+}
+
+impl wi_endpoint_options {
+    const DEFAULT: Self = Self {
+        max_bidi_streams: 100,
+        receive_window: 0,
+    };
+
+    fn transport(self) -> Result<QuicTransportConfig, String> {
+        if self.max_bidi_streams == 0 {
+            return Err("max_bidi_streams is 0".into());
+        }
+        let receive_window = match self.receive_window {
+            0 => VarInt::MAX,
+            bytes => VarInt::from_u64(bytes)
+                .map_err(|_| format!("receive_window {bytes} is past 2^62 - 1"))?,
+        };
+        Ok(QuicTransportConfig::builder()
+            .max_concurrent_bidi_streams(self.max_bidi_streams.into())
+            .receive_window(receive_window)
+            .build())
+    }
+}
+
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn wi_endpoint_bind(
     secret_key: *const u8,
@@ -124,6 +156,35 @@ pub unsafe extern "C" fn wi_endpoint_bind(
     callback: wi_callback,
     context: *mut c_void,
 ) -> u64 {
+    let options = wi_endpoint_options::DEFAULT;
+    unsafe {
+        wi_endpoint_bind_with(
+            secret_key,
+            relays,
+            relay_count,
+            relay_only,
+            alpn,
+            alpn_len,
+            &options,
+            callback,
+            context,
+        )
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn wi_endpoint_bind_with(
+    secret_key: *const u8,
+    relays: *const wi_relay_entry,
+    relay_count: usize,
+    relay_only: bool,
+    alpn: *const u8,
+    alpn_len: usize,
+    options: *const wi_endpoint_options,
+    callback: wi_callback,
+    context: *mut c_void,
+) -> u64 {
+    let transport = unsafe { *options }.transport();
     let secret = SecretKey::from_bytes(&unsafe { key(secret_key) });
     let entries: Vec<_> = if relay_count == 0 {
         Vec::new()
@@ -151,13 +212,18 @@ pub unsafe extern "C" fn wi_endpoint_bind(
         if relays.is_empty() {
             return Outcome::Error("no relay".into());
         }
+        let transport = match transport {
+            Ok(transport) => transport,
+            Err(e) => return Outcome::Error(e),
+        };
         // Direct addresses are the bound interfaces' only: with every relay's QUIC address
         // discovery off (`relay_config`), no port mapping either.
         let mut builder = Endpoint::builder(presets::Minimal)
             .secret_key(secret)
             .alpns(vec![alpn.clone()])
             .relay_mode(RelayMode::Custom(relays.clone()))
-            .portmapper_config(PortmapperConfig::Disabled);
+            .portmapper_config(PortmapperConfig::Disabled)
+            .transport_config(transport);
         if relay_only {
             builder = builder.clear_ip_transports();
         }
