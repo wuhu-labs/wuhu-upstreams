@@ -23,9 +23,20 @@ pub struct wi_endpoint {
     /// iroh's relay map, shared with the endpoint. Its URLs never change; `set_auth_token` is
     /// its only write.
     map: RelayMap,
+    /// Held by a token change from reading the token installed to replacing it.
+    replacing: Arc<Mutex<()>>,
     alpn: Vec<u8>,
     close: RunOnce<()>,
     connections: Arc<Mutex<Connections>>,
+    #[cfg(feature = "test-hooks")]
+    token_hooks: Arc<TokenHooks>,
+}
+
+#[cfg(feature = "test-hooks")]
+#[derive(Default)]
+struct TokenHooks {
+    while_setting: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
+    retries: std::sync::atomic::AtomicUsize,
 }
 
 /// The endpoint's connections, so that its close goes through each one's `Closer`.
@@ -154,9 +165,12 @@ pub unsafe extern "C" fn wi_endpoint_bind(
             Ok(endpoint) => Outcome::Handle(handle(wi_endpoint {
                 endpoint,
                 map: relays,
+                replacing: Default::default(),
                 alpn,
                 close: RunOnce::new(),
                 connections: Default::default(),
+                #[cfg(feature = "test-hooks")]
+                token_hooks: Default::default(),
             })),
             Err(e) => Outcome::error(e),
         }
@@ -174,6 +188,9 @@ pub unsafe extern "C" fn wi_endpoint_set_auth_token(
     let this = unsafe { &*endpoint };
     let endpoint = this.endpoint.clone();
     let map = this.map.clone();
+    let replacing = this.replacing.clone();
+    #[cfg(feature = "test-hooks")]
+    let hooks = this.token_hooks.clone();
     let relay = relay_url(unsafe { text(relay_url_text) });
     let auth_token = unsafe { text(auth_token) };
     spawn(callback, context, async move {
@@ -184,18 +201,30 @@ pub unsafe extern "C" fn wi_endpoint_set_auth_token(
         if endpoint.is_closed() {
             return Outcome::Closed("endpoint closed".into());
         }
-        let Some(installed) = map.get(&relay) else {
-            return Outcome::Error(format!("relay URL {relay} is not in the endpoint's map"));
-        };
-        // The token it holds already: a retry would spend the backoff's one immediate dial.
-        if installed.auth_token == auth_token {
-            return Outcome::Ok;
+        {
+            // One change at a time, so that of two setting one token only the first replaces it.
+            let _replacing = replacing.lock().unwrap_or_else(|e| e.into_inner());
+            let Some(installed) = map.get(&relay) else {
+                return Outcome::Error(format!("relay URL {relay} is not in the endpoint's map"));
+            };
+            #[cfg(feature = "test-hooks")]
+            if let Some(hook) = hooks.while_setting.lock().unwrap().clone() {
+                hook();
+            }
+            // The token it holds already: a retry would spend the backoff's one immediate dial.
+            if installed.auth_token == auth_token {
+                return Outcome::Ok;
+            }
+            // The relay's connection actor reads the map at every dial, and a check restarts a
+            // dial that presents a token the map no longer holds; a report would only cost time.
+            map.insert(relay.clone(), relay_config(relay.clone(), auth_token));
         }
-        // The relay's connection actor reads the map at every dial, and a check restarts a dial
-        // that presents a token the map no longer holds; a report would only cost time. A retry
-        // ends a backoff the actor waits out after a dial with the old token, say one the relay
-        // denied, so the new token is presented now; it leaves a dial or a connection alone.
-        map.insert(relay.clone(), relay_config(relay.clone(), auth_token));
+        // A retry ends a backoff the actor waits out after a dial with the old token, say one the
+        // relay denied, so the new token is presented now; it leaves a dial or a connection alone.
+        #[cfg(feature = "test-hooks")]
+        hooks
+            .retries
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         endpoint.retry_relay(&relay).await;
         Outcome::Ok
     })
@@ -746,6 +775,20 @@ pub unsafe extern "C" fn wi_connection_close(connection: *const wi_connection, c
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn wi_connection_free(connection: *mut wi_connection) {
     guard((), || drop(unsafe { Box::from_raw(connection) }))
+}
+
+#[cfg(feature = "test-hooks")]
+pub unsafe fn while_setting_token(endpoint: *const c_void, hook: Arc<dyn Fn() + Send + Sync>) {
+    let this = unsafe { &*(endpoint as *const wi_endpoint) };
+    *this.token_hooks.while_setting.lock().unwrap() = Some(hook);
+}
+
+#[cfg(feature = "test-hooks")]
+pub unsafe fn token_retries(endpoint: *const c_void) -> usize {
+    let this = unsafe { &*(endpoint as *const wi_endpoint) };
+    this.token_hooks
+        .retries
+        .load(std::sync::atomic::Ordering::SeqCst)
 }
 
 #[cfg(feature = "test-hooks")]
