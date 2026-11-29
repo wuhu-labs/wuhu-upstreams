@@ -44,7 +44,7 @@ pub use hub::while_refusing;
 /// once its end is published, before the relay's side of it is dropped; and once a pull without
 /// waiting found its queue empty, on the caller's thread, before the pull returns.
 #[cfg(feature = "test-hooks")]
-pub use hub::{after_empty_pull, after_session_ends, as_refusal_writes};
+pub use hub::{after_empty_pull, after_session_ends, as_refusal_writes, before_refusal_timer};
 
 /// For the crate's own tests (the `test-hooks` feature): what a `wi_hub_session` holds and did.
 #[cfg(feature = "test-hooks")]

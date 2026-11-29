@@ -142,6 +142,8 @@ struct SessionHooks {
     after_ending: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     /// Run once by a pull without waiting that found the queue empty, before it returns.
     after_empty_pull: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    /// Run once the refusal is queued and recorded, before its timer starts.
+    before_refusal_timer: Mutex<Option<Box<dyn FnOnce() + Send>>>,
 }
 
 #[cfg(feature = "test-hooks")]
@@ -417,6 +419,8 @@ async fn admit(
             // Refused once the caller's next pull says the refusal went out; a caller whose write
             // of it holds ends failed, so it aborts its transport.
             io.session.refusal_queued(refusal);
+            #[cfg(feature = "test-hooks")]
+            run_once(&io.session.hooks.before_refusal_timer);
             match tokio::time::timeout(REFUSAL_TIMEOUT, io.session.refusal_out.notified()).await {
                 Ok(()) => Err(Ending::Refused),
                 Err(_) => Err(Ending::Failed(REFUSAL_HELD.into())),
@@ -819,6 +823,12 @@ pub unsafe fn as_refusal_writes(session: *const c_void, hook: Box<dyn FnOnce() +
 pub unsafe fn after_empty_pull(session: *const c_void, hook: Box<dyn FnOnce() + Send>) {
     let session = &unsafe { &*(session as *const wi_hub_session) }.0;
     *lock(&session.hooks.after_empty_pull) = Some(hook);
+}
+
+#[cfg(feature = "test-hooks")]
+pub unsafe fn before_refusal_timer(session: *const c_void, hook: Box<dyn FnOnce() + Send>) {
+    let session = &unsafe { &*(session as *const wi_hub_session) }.0;
+    *lock(&session.hooks.before_refusal_timer) = Some(hook);
 }
 
 #[cfg(feature = "test-hooks")]

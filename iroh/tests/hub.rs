@@ -1245,11 +1245,14 @@ fn a_session_whose_frames_are_not_pulled_ends_failed_at_the_two_second_write_tim
         "the relay waits to write past {OUTBOUND_FRAMES} unpulled frames: {} unpulled",
         session.probe().unpulled
     );
+    // From here to the parked push the checks race the relay's own 2 s write timeout, which
+    // runs in iroh-relay, out of reach of a hook: a session that ended first is named as such.
     let raw = session.session;
     for _ in 0..INBOUND_FRAMES {
         assert!(
             try_push(raw, b"one"),
-            "the session holds {INBOUND_FRAMES} unread frames"
+            "the session holds {INBOUND_FRAMES} unread frames (ended first: {:?})",
+            session.ending()
         );
     }
     assert!(!try_push(raw, b"one"), "and no more");
@@ -1260,7 +1263,8 @@ fn a_session_whose_frames_are_not_pulled_ends_failed_at_the_two_second_write_tim
     assert!(
         eventually(Duration::from_secs(1), || session.probe().waited[0]
             > waited),
-        "a push waits while the session is full"
+        "a push waits while the session is full (ended first: {:?})",
+        session.ending()
     );
     let second = wait(second);
     assert_eq!(
@@ -1646,24 +1650,60 @@ fn a_pull_that_found_nothing_before_the_refusal_was_queued_acknowledges_no_refus
     );
     // The pull finds the queue empty and, before it returns, waits until admission has queued
     // the refusal and noted which frame it is; admission writes it only once the pull found
-    // nothing. Neither hook owns the session, so one that never runs keeps nothing alive.
+    // nothing, and starts its timer only once the pull has returned, so the pull's decision on
+    // the acknowledgment is made before the timer can end the session. Neither hook owns the
+    // session, so one that never runs keeps nothing alive; a wait that runs out is the
+    // fixture's failure, not an interleaving.
+    let missed = Arc::new(Mutex::new(Vec::<&'static str>::new()));
     let (entered, empty) = std::sync::mpsc::channel::<()>();
+    let (returned, decided) = std::sync::mpsc::channel::<()>();
     let weak = Arc::downgrade(&session);
+    let miss = missed.clone();
     let after_empty = move || {
         let _ = entered.send(());
-        eventually(Duration::from_secs(5), || {
+        let queued = eventually(Duration::from_secs(5), || {
             weak.upgrade()
                 .is_none_or(|session| session.probe().refusal.is_some())
         });
+        if !queued {
+            miss.lock()
+                .unwrap()
+                .push("the pull waiting for the refusal to be queued");
+        }
     };
     unsafe { wuhu_iroh::after_empty_pull(session.session as *const c_void, Box::new(after_empty)) };
+    let miss = missed.clone();
     let as_written = move || {
         // On the session's task: off its worker, whose tasks it would otherwise hold up.
-        let _ = tokio::task::block_in_place(|| empty.recv_timeout(Duration::from_secs(5)));
+        let found = tokio::task::block_in_place(|| empty.recv_timeout(Duration::from_secs(5)));
+        if found.is_err() {
+            miss.lock()
+                .unwrap()
+                .push("the refusal waiting for the pull to find nothing");
+        }
     };
     unsafe { wuhu_iroh::as_refusal_writes(session.session as *const c_void, Box::new(as_written)) };
-    let raw = session.session;
-    let pulling = std::thread::spawn(move || try_pull(raw).is_none());
+    let miss = missed.clone();
+    let before_timer = move || {
+        let pulled = tokio::task::block_in_place(|| decided.recv_timeout(Duration::from_secs(5)));
+        if pulled.is_err() {
+            miss.lock()
+                .unwrap()
+                .push("the refusal timer waiting for the pull to return");
+        }
+    };
+    unsafe {
+        wuhu_iroh::before_refusal_timer(session.session as *const c_void, Box::new(before_timer))
+    };
+    // The pull's thread owns the session too, whatever becomes of this one.
+    let pulling = {
+        let session = session.clone();
+        std::thread::spawn(move || {
+            let found = try_pull(session.session).is_none();
+            let _ = returned.send(());
+            found
+        })
+    };
     let (_, admission) = bridge.admission.held.lock().unwrap().remove(0);
     unsafe { wi_admission_complete(admission as *mut c_void, false) };
     assert!(pulling.join().unwrap(), "the pull found nothing");
@@ -1674,6 +1714,11 @@ fn a_pull_that_found_nothing_before_the_refusal_was_queued_acknowledges_no_refus
     assert!(
         eventually(Duration::from_secs(4), || session.ending().is_some()),
         "the refused session ended"
+    );
+    assert_eq!(
+        *missed.lock().unwrap(),
+        Vec::<&str>::new(),
+        "every rendezvous met"
     );
     let (code, message) = session.ending().unwrap();
     assert_eq!(

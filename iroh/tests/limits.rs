@@ -16,6 +16,7 @@ use iroh::{
 
 const STREAM: usize = 1_250_000;
 const WINDOW: usize = 256 << 10;
+const FINISHED: i32 = 1;
 
 type Pair = [*mut c_void; 2];
 
@@ -87,12 +88,15 @@ fn read_exactly(recv: *mut c_void, count: usize, chunk: usize) -> Vec<u8> {
     bytes
 }
 
-/// Ends a stream both ways, the peer's side read to its end.
+/// Ends a stream both ways, the peer's side read to its end and its finish acknowledged: the
+/// stream is retired on the end that accepted it.
 fn end(([send, recv], [peer_send, peer_recv]): (Pair, Pair)) {
     assert_eq!(unsafe { wi_send_finish(send) }, 0);
     assert_eq!(read_to_end(peer_recv), b"x");
     assert_eq!(unsafe { wi_send_finish(peer_send) }, 0);
     assert_eq!(read_to_end(recv), b"");
+    let acknowledged = wait(call(|cb, cx| unsafe { wi_send_stopped(peer_send, cb, cx) }));
+    assert_eq!(acknowledged.status, FINISHED, "{acknowledged:?}");
     free(([send, recv], [peer_send, peer_recv]));
 }
 
@@ -210,8 +214,14 @@ fn a_reply_larger_than_the_window_arrives_whole_as_it_is_read() {
         wi_connection_accept(link.outgoing, cb, cx)
     })));
     assert_eq!(read_exactly(theirs[1], 1, 1), b"q");
+    // Within the stream's own window and the sender's buffer: only the connection's window holds
+    // the reply back, though this end opened the stream.
     let reply: Vec<u8> = (0..4 * WINDOW).map(|i| i as u8).collect();
     let writing = write(theirs[0], &reply);
+    assert!(
+        waits(&writing),
+        "a reply four times the window is taken while nothing reads"
+    );
     assert!(read_exactly(ours[1], reply.len(), 16 << 10) == reply);
     ok(writing);
     assert_eq!(unsafe { wi_send_finish(theirs[0]) }, 0);
