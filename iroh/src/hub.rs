@@ -142,11 +142,16 @@ struct SessionHooks {
     after_ending: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     /// Run once by a pull without waiting that found the queue empty, before it returns.
     after_empty_pull: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    /// Run once the refusal is queued and recorded, before its timer starts.
+    before_refusal_timer: Mutex<Option<Box<dyn FnOnce() + Send>>>,
 }
 
 #[cfg(feature = "test-hooks")]
 fn run_once(hook: &Mutex<Option<Box<dyn FnOnce() + Send>>>) {
-    if let Some(hook) = lock(hook).take() {
+    // Taken in its own statement: the slot's lock is released before the hook runs, so a hook
+    // that arms the slot again does not deadlock.
+    let hook = lock(hook).take();
+    if let Some(hook) = hook {
         hook();
     }
 }
@@ -254,6 +259,9 @@ struct Hub {
     establish_timeout: Mutex<Duration>,
     #[cfg(feature = "test-hooks")]
     while_disconnecting: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    /// The relay's write timeout for later sessions, iroh-relay's 2 s when `None`.
+    #[cfg(feature = "test-hooks")]
+    write_timeout: Mutex<Option<Duration>>,
     #[cfg(feature = "test-hooks")]
     while_refusing: Mutex<Option<Box<dyn FnOnce() + Send>>>,
 }
@@ -417,6 +425,8 @@ async fn admit(
             // Refused once the caller's next pull says the refusal went out; a caller whose write
             // of it holds ends failed, so it aborts its transport.
             io.session.refusal_queued(refusal);
+            #[cfg(feature = "test-hooks")]
+            run_once(&io.session.hooks.before_refusal_timer);
             match tokio::time::timeout(REFUSAL_TIMEOUT, io.session.refusal_out.notified()).await {
                 Ok(()) => Err(Ending::Refused),
                 Err(_) => Err(Ending::Failed(REFUSAL_HELD.into())),
@@ -457,8 +467,11 @@ async fn serve(
         *key = Some(guard.endpoint_id());
     }
     let stream = RelayedStream::new(io, hub.key_cache.clone());
-    hub.clients
-        .register(Config::new(guard, stream, version), hub.metrics.clone());
+    #[allow(unused_mut)]
+    let mut config = Config::new(guard, stream, version);
+    #[cfg(feature = "test-hooks")]
+    hub.configure(&mut config);
+    hub.clients.register(config, hub.metrics.clone());
 }
 
 #[allow(non_camel_case_types)]
@@ -482,6 +495,8 @@ pub unsafe extern "C" fn wi_hub_new(access: wi_relay_access) -> *mut wi_hub {
             establish_timeout: Mutex::new(ESTABLISH_TIMEOUT),
             #[cfg(feature = "test-hooks")]
             while_disconnecting: Mutex::new(None),
+            #[cfg(feature = "test-hooks")]
+            write_timeout: Mutex::new(None),
             #[cfg(feature = "test-hooks")]
             while_refusing: Mutex::new(None),
         }))))
@@ -798,6 +813,21 @@ pub unsafe fn while_disconnecting(hub: *const c_void, hook: Box<dyn FnOnce() + S
 }
 
 #[cfg(feature = "test-hooks")]
+impl Hub {
+    fn configure<S>(&self, config: &mut Config<S>) {
+        if let Some(timeout) = *lock(&self.write_timeout) {
+            config.write_timeout = timeout;
+        }
+    }
+}
+
+#[cfg(feature = "test-hooks")]
+pub unsafe fn set_write_timeout(hub: *const c_void, timeout: Duration) {
+    let hub = unsafe { &*(hub as *const wi_hub) };
+    *lock(&hub.0.write_timeout) = Some(timeout);
+}
+
+#[cfg(feature = "test-hooks")]
 pub unsafe fn set_establish_timeout(hub: *const c_void, timeout: Duration) {
     let hub = unsafe { &*(hub as *const wi_hub) };
     *lock(&hub.0.establish_timeout) = timeout;
@@ -819,6 +849,12 @@ pub unsafe fn as_refusal_writes(session: *const c_void, hook: Box<dyn FnOnce() +
 pub unsafe fn after_empty_pull(session: *const c_void, hook: Box<dyn FnOnce() + Send>) {
     let session = &unsafe { &*(session as *const wi_hub_session) }.0;
     *lock(&session.hooks.after_empty_pull) = Some(hook);
+}
+
+#[cfg(feature = "test-hooks")]
+pub unsafe fn before_refusal_timer(session: *const c_void, hook: Box<dyn FnOnce() + Send>) {
+    let session = &unsafe { &*(session as *const wi_hub_session) }.0;
+    *lock(&session.hooks.before_refusal_timer) = Some(hook);
 }
 
 #[cfg(feature = "test-hooks")]

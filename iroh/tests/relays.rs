@@ -901,18 +901,23 @@ fn two_calls_setting_one_new_token_at_once_retry_once() {
     // A call that read the token installed waits, off its runtime worker so that the other call
     // still runs, until the other call found it holding the lock or, without one, read the token
     // installed too.
+    // A wait that runs out is the fixture's failure, not an interleaving.
     let address = endpoint as usize;
     let reading = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
-    let read = reading.clone();
+    let missed = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let (read, miss) = (reading.clone(), missed.clone());
     let both: std::sync::Arc<dyn Fn() + Send + Sync> = std::sync::Arc::new(move || {
         let endpoint = address as *const c_void;
         read.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        tokio::task::block_in_place(|| {
+        let met = tokio::task::block_in_place(|| {
             eventually(Duration::from_secs(5), || {
                 (unsafe { wuhu_iroh::token_setters_contended(endpoint) }) == 1
                     || read.load(std::sync::atomic::Ordering::SeqCst) == 2
             })
         });
+        if !met {
+            miss.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
     });
     unsafe { wuhu_iroh::while_setting_token(endpoint, both) };
     let token = CString::new("new").unwrap();
@@ -926,6 +931,11 @@ fn two_calls_setting_one_new_token_at_once_retry_once() {
     for done in calls {
         ok(done);
     }
+    assert_eq!(
+        missed.load(std::sync::atomic::Ordering::SeqCst),
+        0,
+        "a call waited out its rendezvous"
+    );
     assert_eq!(unsafe { wuhu_iroh::token_retries(endpoint) }, 1);
     assert_eq!(
         unsafe { wuhu_iroh::token_setters_contended(endpoint) },

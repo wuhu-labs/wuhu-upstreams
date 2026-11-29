@@ -12,6 +12,16 @@ mod watch;
 #[cfg(feature = "test-hooks")]
 pub use endpoint::net_reports;
 
+/// For the crate's own tests (the `test-hooks` feature): how many `MAX_STREAMS` frames for
+/// bidirectional streams `connection` (a `wi_connection`) has received from its peer.
+#[cfg(feature = "test-hooks")]
+pub use endpoint::bidi_credit_frames_received;
+
+/// For the crate's own tests (the `test-hooks` feature): how many times a write of `send` (a
+/// `wi_send`) found the stream unable to take more and parked.
+#[cfg(feature = "test-hooks")]
+pub use stream::parked_writes;
+
 /// For the crate's own tests (the `test-hooks` feature): runs a full net report, as a relay map
 /// change does, and returns once a full report that started after the call has completed.
 /// Reads and writes no relay entry.
@@ -33,6 +43,11 @@ pub use hub::while_disconnecting;
 #[cfg(feature = "test-hooks")]
 pub use hub::set_establish_timeout;
 
+/// For the crate's own tests (the `test-hooks` feature): how long the relay waits on one write to
+/// a later session of `hub` (a `wi_hub`) before it ends the session, 2 s otherwise.
+#[cfg(feature = "test-hooks")]
+pub use hub::set_write_timeout;
+
 /// For the crate's own tests (the `test-hooks` feature): the next refusal of `hub` (a `wi_hub`)
 /// runs `hook` once, on the session's task, after the refusal is queued for the caller to pull
 /// and before the hub notes which frame it is.
@@ -44,7 +59,7 @@ pub use hub::while_refusing;
 /// once its end is published, before the relay's side of it is dropped; and once a pull without
 /// waiting found its queue empty, on the caller's thread, before the pull returns.
 #[cfg(feature = "test-hooks")]
-pub use hub::{after_empty_pull, after_session_ends, as_refusal_writes};
+pub use hub::{after_empty_pull, after_session_ends, as_refusal_writes, before_refusal_timer};
 
 /// For the crate's own tests (the `test-hooks` feature): what a `wi_hub_session` holds and did.
 #[cfg(feature = "test-hooks")]

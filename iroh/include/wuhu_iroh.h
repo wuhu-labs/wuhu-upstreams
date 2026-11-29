@@ -121,8 +121,9 @@ uint64_t wi_endpoint_bind(const uint8_t secret_key[32], const wi_relay_entry *re
  * endpoint returns credit for ended streams (ended both ways, the peer's data read to its end) only
  * once more than an eighth of max_bidi_streams have ended, so a peer can rely on
  * max_bidi_streams - max_bidi_streams / 8 streams opening at once (88 at 100, 896 at 1024); past
- * that its wi_connection_open may wait for credit. Every stream costs bookkeeping on both ends
- * whatever bytes it carries, which the cap bounds and receive_window does not.
+ * that its wi_connection_open may wait for credit. Every stream the peer opens costs bookkeeping
+ * on both ends whatever bytes it carries, which the cap bounds and receive_window does not; the
+ * streams this endpoint opens are bounded by neither.
  * receive_window is the stream payload the peer may have sent on the connection that no read took
  * yet, on every stream whoever opened it; 0 for no bound. It bounds unread stream payload per
  * connection: it is not memory (packets, stream state and the 10 MB send buffer are outside it),

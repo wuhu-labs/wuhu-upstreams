@@ -305,8 +305,11 @@ pub unsafe extern "C" fn wi_endpoint_set_auth_token(
                 return Outcome::Error(format!("relay URL {relay} is not in the endpoint's map"));
             };
             #[cfg(feature = "test-hooks")]
-            if let Some(hook) = hooks.while_setting.lock().unwrap().clone() {
-                hook();
+            {
+                let hook = hooks.while_setting.lock().unwrap().clone();
+                if let Some(hook) = hook {
+                    hook();
+                }
             }
             // The token it holds already: a retry would spend the backoff's one immediate dial.
             if installed.auth_token == auth_token {
@@ -872,6 +875,12 @@ pub unsafe extern "C" fn wi_connection_close(connection: *const wi_connection, c
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn wi_connection_free(connection: *mut wi_connection) {
     guard((), || drop(unsafe { Box::from_raw(connection) }))
+}
+
+#[cfg(feature = "test-hooks")]
+pub unsafe fn bidi_credit_frames_received(connection: *const c_void) -> u64 {
+    let this = unsafe { &*(connection as *const wi_connection) };
+    this.0.connection.stats().frame_rx.max_streams_bidi
 }
 
 #[cfg(feature = "test-hooks")]

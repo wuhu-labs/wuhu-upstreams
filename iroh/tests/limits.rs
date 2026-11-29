@@ -16,6 +16,7 @@ use iroh::{
 
 const STREAM: usize = 1_250_000;
 const WINDOW: usize = 256 << 10;
+const FINISHED: i32 = 1;
 
 type Pair = [*mut c_void; 2];
 
@@ -87,12 +88,15 @@ fn read_exactly(recv: *mut c_void, count: usize, chunk: usize) -> Vec<u8> {
     bytes
 }
 
-/// Ends a stream both ways, the peer's side read to its end.
+/// Ends a stream both ways, the peer's side read to its end and its finish acknowledged: the
+/// stream is retired on the end that accepted it.
 fn end(([send, recv], [peer_send, peer_recv]): (Pair, Pair)) {
     assert_eq!(unsafe { wi_send_finish(send) }, 0);
     assert_eq!(read_to_end(peer_recv), b"x");
     assert_eq!(unsafe { wi_send_finish(peer_send) }, 0);
     assert_eq!(read_to_end(recv), b"");
+    let acknowledged = wait(call(|cb, cx| unsafe { wi_send_stopped(peer_send, cb, cx) }));
+    assert_eq!(acknowledged.status, FINISHED, "{acknowledged:?}");
     free(([send, recv], [peer_send, peer_recv]));
 }
 
@@ -111,11 +115,23 @@ fn at_the_default_a_peer_waits_for_credit_until_more_than_an_eighth_of_its_100_s
     let mut held: Vec<_> = (0..100).map(|_| link.stream(b"x")).collect();
     let opening = open(link.outgoing);
     assert!(waits(&opening), "the 101st stream waits");
+    let credit = || unsafe { wuhu_iroh::bidi_credit_frames_received(link.outgoing) };
+    let before = credit();
     for _ in 0..12 {
         end(held.pop().unwrap());
     }
+    // Credit the acceptor queued as it retired the twelfth leaves in a packet no later than one
+    // it writes after: once that packet's byte is read, no credit is on its way.
+    let (ours, theirs) = &held[0];
+    ok(write(theirs[0], b"p"));
+    assert_eq!(read_exactly(ours[1], 1, 1), b"p");
+    assert_eq!(credit(), before, "no credit for streams while 12 ended");
     assert!(waits(&opening), "the 101st stream waits while 12 ended");
     end(held.pop().unwrap());
+    assert!(
+        eventually(Duration::from_secs(2), || credit() > before),
+        "credit comes once 13 ended"
+    );
     free_pair(pair(
         opening
             .recv_timeout(Duration::from_secs(2))
@@ -210,8 +226,18 @@ fn a_reply_larger_than_the_window_arrives_whole_as_it_is_read() {
         wi_connection_accept(link.outgoing, cb, cx)
     })));
     assert_eq!(read_exactly(theirs[1], 1, 1), b"q");
-    let reply: Vec<u8> = (0..4 * WINDOW).map(|i| i as u8).collect();
-    let writing = write(theirs[0], &reply);
+    // Within the stream's own window and the sender's buffer: only the connection's window holds
+    // the reply back, though this end opened the stream.
+    let reply: Vec<u8> = (0..WINDOW + 1).map(|i| i as u8).collect();
+    ok(write(theirs[0], &reply[..WINDOW]));
+    let parked = || unsafe { wuhu_iroh::parked_writes(theirs[0]) };
+    assert_eq!(parked(), 0, "the window's worth is taken without a wait");
+    let writing = write(theirs[0], &reply[WINDOW..]);
+    assert!(
+        eventually(Duration::from_secs(2), || parked() > 0),
+        "the byte past the window waits while nothing reads"
+    );
+    assert!(waits(&writing), "and stays unwritten");
     assert!(read_exactly(ours[1], reply.len(), 16 << 10) == reply);
     ok(writing);
     assert_eq!(unsafe { wi_send_finish(theirs[0]) }, 0);
