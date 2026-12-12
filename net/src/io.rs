@@ -148,27 +148,53 @@ pub struct Listen<'a> {
     pub host: &'a [u8],
     pub port: u16,
     pub unix_path: &'a [u8],
-    pub listening_socket: c_int,
+    pub adopted: Option<Socket>,
     pub reuse_port: bool,
+}
+
+/// The descriptor a caller handed over, if it did: the library's from here on, so closed
+/// wherever the call fails.
+///
+/// # Safety
+/// A `descriptor` that is not negative is an open descriptor nobody else closes.
+pub unsafe fn adopt(descriptor: c_int) -> Option<Socket> {
+    // SAFETY: the caller's contract, which is the header's.
+    (descriptor >= 0).then(|| unsafe { Socket::from_raw_fd(descriptor) })
+}
+
+/// The stream a descriptor is that its caller connected.
+pub fn connected(socket: Socket) -> Result<Transport, Failure> {
+    let unconnected = || Failure::invalid("connected_socket is not a connected stream socket");
+    if !socket.r#type().is_ok_and(|kind| kind == Type::STREAM) || socket.peer_addr().is_err() {
+        return Err(unconnected());
+    }
+    let local = socket.local_addr().map_err(|_| unconnected())?;
+    socket.set_nonblocking(true).map_err(|e| Failure::io(&e))?;
+    if local.is_unix() {
+        UnixStream::from_std(socket.into()).map(Transport::Unix)
+    } else if local.as_socket().is_some() {
+        TcpStream::from_std(socket.into()).map(Transport::Tcp)
+    } else {
+        return Err(unconnected());
+    }
+    .map_err(|e| Failure::io(&e))
 }
 
 const BACKLOG: c_int = 1024;
 
 /// Binds and listens, or adopts the descriptor; inside the runtime's context.
-pub fn listen(spec: &Listen<'_>) -> Result<Listening, Failure> {
+pub fn listen(spec: Listen<'_>) -> Result<Listening, Failure> {
     let given = [
         !spec.host.is_empty(),
         !spec.unix_path.is_empty(),
-        spec.listening_socket >= 0,
+        spec.adopted.is_some(),
     ];
     if given.iter().filter(|given| **given).count() != 1 {
         return Err(Failure::invalid(
             "exactly one of host, unix_path and listening_socket says where to listen",
         ));
     }
-    if spec.listening_socket >= 0 {
-        // SAFETY: by contract the descriptor is an open socket the caller hands over for good.
-        let socket = unsafe { Socket::from_raw_fd(spec.listening_socket) };
+    if let Some(socket) = spec.adopted {
         socket.set_nonblocking(true).map_err(|e| Failure::io(&e))?;
         let unix = socket.local_addr().map_err(|e| Failure::io(&e))?.is_unix();
         return if unix {

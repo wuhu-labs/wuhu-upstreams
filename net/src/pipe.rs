@@ -30,6 +30,8 @@ impl std::error::Error for Aborted {}
 enum End {
     Open,
     Finished,
+    /// Ended as failed: what was written is read first, then the error.
+    Failed,
     Aborted,
 }
 
@@ -98,6 +100,15 @@ impl Pipe {
         self.end(End::Aborted);
     }
 
+    pub fn fail(&self) {
+        self.end(End::Failed);
+    }
+
+    /// Whether the writer ended the body as failed.
+    pub fn failed(&self) -> bool {
+        lock(&self.0).end == End::Failed
+    }
+
     /// Whether the writer ended the body, either way.
     pub fn ended(&self) -> bool {
         lock(&self.0).end != End::Open
@@ -114,8 +125,10 @@ impl Pipe {
             }
             return Poll::Ready(Some(Ok(chunk)));
         }
-        if state.end == End::Finished {
-            return Poll::Ready(None);
+        match state.end {
+            End::Finished => return Poll::Ready(None),
+            End::Failed => return Poll::Ready(Some(Err(Aborted))),
+            End::Open | End::Aborted => {}
         }
         state.reader = Some(cx.waker().clone());
         Poll::Pending

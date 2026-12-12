@@ -184,11 +184,12 @@ typedef struct wn_client_config {
   uint32_t connect_timeout_ms;
   /* How long an unused connection is kept; 0 keeps none between requests. */
   uint32_t pool_idle_timeout_ms;
-  /* Unused connections kept per origin. */
+  /* Unused connections kept per origin; 0 keeps none, as an idle timeout of 0. */
   uint32_t pool_max_idle_per_origin;
   /* While an HTTP/2 connection has open streams and has read nothing for this long, a PING is
    * sent; a connection that does not acknowledge it within the timeout is closed and its streams
-   * end with WN_E_CLOSED. 0 sends none. */
+   * end with WN_E_CLOSED. An interval of 0 sends none; a timeout of 0 with an interval is 20
+   * seconds. */
   uint32_t http2_keepalive_interval_ms;
   uint32_t http2_keepalive_timeout_ms;
   bool http1_only;
@@ -218,7 +219,8 @@ typedef struct wn_request_options {
   const uint8_t *head;
   size_t head_len;
   /* Non-empty: connect to this Unix socket and send the request there (the URL then gives only
-   * Host and the target, and must be http). */
+   * Host and the target, and must be http): Host is the URL's authority unless the header list
+   * has one. */
   const uint8_t *unix_path;
   size_t unix_path_len;
   /* A bound from the send to the response head; 0 for none. Past it the exchange ends with
@@ -238,18 +240,23 @@ typedef struct wn_request_options {
 wn_status wn_client_send(wn_client *client, const wn_request_options *request, wn_result *out);
 
 /* One chunk of a WN_BODY_STREAM body. It completes once the chunk before it was taken by the
- * transport, so at most one chunk is queued: that lag is the backpressure. */
+ * transport, so at most one chunk is queued: that lag is the backpressure. WN_E_STATE when the
+ * body is not WN_BODY_STREAM or was finished; WN_E_CLOSED when the request already failed or was
+ * answered before its body ended. */
 wn_status wn_exchange_write(wn_exchange *exchange, const uint8_t *bytes, size_t len, wn_result *out, void *context, wn_callback callback);
 /* The body's end. */
 void wn_exchange_finish(wn_exchange *exchange);
 
 /* The response head. code: the status; value: the version (10, 11 or 20); buffer: a string list
  * of the reason phrase (empty over HTTP/2), then the header list. Informational responses are
- * skipped. */
+ * skipped. A connection that could not be made fails here, with the codes wn_stream_opened
+ * answers (WN_E_CONNECT, WN_E_CONNECT_TIMEOUT, WN_E_RESOLVE, WN_E_TLS, WN_E_CERTIFICATE). An
+ * exchange that ended with an error answers that error to every later wn_exchange_head and
+ * wn_exchange_read. WN_E_STATE once the head was taken. */
 wn_status wn_exchange_head(wn_exchange *exchange, wn_result *out, void *context, wn_callback callback);
 /* The next chunk of the response body, after the head: WN_OK with a non-empty buffer, or WN_END.
  * Nothing is read from the connection beyond what was asked for, apart from the transport's own
- * window. */
+ * window. WN_E_STATE before the head was taken. */
 wn_status wn_exchange_read(wn_exchange *exchange, wn_result *out, void *context, wn_callback callback);
 
 /* Ends the exchange now: over HTTP/1.1 its connection closes, over HTTP/2 its stream is reset. */
@@ -264,7 +271,9 @@ typedef struct wn_websocket wn_websocket;
 
 typedef struct wn_websocket_config {
   /* The largest frame and the largest message (after reassembly) accepted; a larger one fails
-   * the connection with close code 1009 and the receive with WN_E_MESSAGE_TOO_LARGE. */
+   * the connection with close code 1009 and the receive with WN_E_MESSAGE_TOO_LARGE. The library
+   * then proceeds as after wn_websocket_close with 1009: it waits for the peer's close frame up
+   * to close_timeout_ms and closes the transport; the caller only frees. */
   uint64_t max_frame_bytes;
   uint64_t max_message_bytes;
   /* Bytes of sent messages, frame headers included, that may be queued unwritten while
@@ -305,9 +314,10 @@ typedef enum wn_message_kind {
 /* The next message. WN_OK: code is WN_MESSAGE_TEXT (valid UTF-8) or WN_MESSAGE_BINARY, buffer the
  * payload. WN_END: the peer's close frame arrived (code its close code, 1005 for a frame without
  * one, buffer its reason), or the transport ended after our close frame without one from the
- * peer (code 0, empty buffer). A ping is answered by the library and neither it nor
- * a pong is delivered. The socket is read only to answer this call, so a caller that stops
- * asking stops the peer. */
+ * peer (code 0, empty buffer). A ping is answered by the library, and neither it nor a pong is
+ * delivered; while the transport is not taking bytes at most one pong waits, the latest ping's,
+ * so a peer that pings without reading queues nothing more. The socket is read only to answer
+ * this call, so a caller that stops asking stops the peer. */
 wn_status wn_websocket_receive(wn_websocket *websocket, wn_result *out, void *context, wn_callback callback);
 
 /* With this flag a send completes only when its bytes were written to the transport. */
@@ -328,7 +338,11 @@ wn_status wn_websocket_send(wn_websocket *websocket, wn_message_kind kind, const
  * so a wn_websocket_receive made after the close completed still answers WN_END with its
  * code. wn_cancel(websocket, WN_OUT) ends every wait pending in the slot, a pending
  * wn_websocket_close's included: the close itself goes on (its frame stays queued or sent, the
- * transport closes when the peer's frame arrives or close_timeout_ms passes). */
+ * transport closes when the peer's frame arrives or close_timeout_ms passes). When the peer's
+ * close frame arrives first, the library answers it with a close frame of the same code and
+ * closes the transport once that is written or close_timeout_ms passed. A wn_websocket_close
+ * made after a close frame was sent or received sends no second frame and completes when the
+ * transport has closed. */
 wn_status wn_websocket_close(wn_websocket *websocket, uint16_t code, const uint8_t *reason, size_t reason_len, wn_result *out, void *context, wn_callback callback);
 
 /* Closes the transport without a close frame. */
@@ -345,7 +359,9 @@ typedef enum wn_server_event_kind {
   /* A connection was accepted. text: a string list of its local and remote addresses. */
   WN_SERVER_ACCEPTED = 1,
   /* A connection failed (accept, TLS handshake, a broken request, a timeout). text: a string list
-   * of one message. A failed accept has connection 0. */
+   * of one message. A failed accept has connection 0. An end the caller asked for
+   * (wn_request_abort, wn_request_fail, wn_server_drain, wn_server_close_connections,
+   * wn_server_free) is not a failure and raises none. */
   WN_SERVER_CONNECTION_ERROR = 2,
   /* A connection is gone; no event names it again. */
   WN_SERVER_CONNECTION_CLOSED = 3,
@@ -363,7 +379,10 @@ typedef struct wn_server_callbacks {
   void *(*on_request)(void *context, wn_request *request, uint64_t connection, wn_buffer head, bool has_body);
   /* The peer went away (or the server closed the connection) before the response was complete:
    * called at most once per request, never after wn_request_free returned, and wn_request_free
-   * waits for a call in progress. It must not call back into the request. */
+   * waits for a call in progress. It must not call back into the request. Over HTTP/1.1 a
+   * departure is noticed when the connection is read or written: while a response is idle and
+   * unread bytes of the peer are waiting (an unfinished request body the handler has not read,
+   * or a pipelined request), it is noticed at the next read or write. */
   void (*on_cancelled)(void *request_context);
   /* `text` is borrowed for the call. Events of one connection arrive in order. */
   void (*on_event)(void *context, wn_server_event_kind kind, uint64_t connection, const uint8_t *text, size_t text_len);
@@ -373,7 +392,8 @@ typedef struct wn_server_config {
   /* Where to listen, exactly one of: `host` and `port` (an IP literal, or a name, resolved
    * inside the call by a blocking lookup and bound at its first address; port 0 takes a free
    * one), `unix_path` (the path must not exist), or `listening_socket`, a descriptor already bound and
-   * listening that the server owns from here (-1 for none). */
+   * listening that the server owns from here (-1 for none). The descriptor is the library's from
+   * the call on, whatever the call answers: when it fails, the descriptor is closed. */
   const uint8_t *host;
   size_t host_len;
   uint16_t port;
@@ -385,7 +405,8 @@ typedef struct wn_server_config {
   /* Empty for plain HTTP/1.1. Otherwise TLS offering h2 and http/1.1: a string list of the
    * default identity's certificate chain (PEM) and private key (PEM), then any number of parent
    * name, chain, key triples: a handshake whose SNI name is exactly one label under a parent
-   * name gets that identity. */
+   * name gets that identity. An identity whose key does not match its certificate is refused
+   * (WN_E_INVALID). */
   const uint8_t *tls;
   size_t tls_len;
   /* A head larger than this is answered 431; at most this many header fields are accepted. */
@@ -409,7 +430,9 @@ typedef struct wn_server_config {
 wn_status wn_server_bind(const wn_server_config *config, wn_result *out);
 
 /* Replaces the identities (as `tls` in the configuration) for handshakes from now on; the
- * connections there are keep theirs. WN_E_STATE on a plain server. */
+ * connections there are keep theirs. WN_E_STATE on a plain server; WN_E_INVALID, with the
+ * identities unchanged, for a list it cannot use, an identity whose key does not match its
+ * certificate included. */
 wn_status wn_server_set_tls(wn_server *server, const uint8_t *tls, size_t tls_len, wn_result *out);
 
 /* Stops accepting and closes the listening socket (unlinking nothing); completes when it is
@@ -448,6 +471,11 @@ wn_status wn_request_respond_stream(wn_request *request, uint16_t status, const 
  * WN_E_CLOSED once the peer is gone. */
 wn_status wn_request_write(wn_request *request, const uint8_t *bytes, size_t len, wn_result *out, void *context, wn_callback callback);
 void wn_request_finish(wn_request *request);
+/* Ends a streamed response body as failed, in the order of its chunks: those already given
+ * to wn_request_write are written first, then over HTTP/1.1 the connection closes without
+ * the terminating chunk and over HTTP/2 the stream is reset. Like wn_request_finish it
+ * returns at once and waits for nobody. */
+void wn_request_fail(wn_request *request);
 
 /* Answers 101 to a WebSocket handshake (the library adds Upgrade, Connection and
  * Sec-WebSocket-Accept; `headers` is a header list to add, a Sec-WebSocket-Protocol among them)
@@ -469,13 +497,19 @@ typedef struct wn_stream wn_stream;
 typedef struct wn_listener wn_listener;
 
 typedef struct wn_connect_options {
-  /* Exactly one of `host` and `port` (an IP literal, or a name the runtime resolves) or
-   * `unix_path`. */
+  /* Exactly one of `host` and `port` (an IP literal, or a name the runtime resolves),
+   * `unix_path`, or `connected_socket`. */
   const uint8_t *host;
   size_t host_len;
   uint16_t port;
   const uint8_t *unix_path;
   size_t unix_path_len;
+  /* Instead of `host` or `unix_path`: a stream socket descriptor the caller already connected
+   * (TCP or Unix), with whatever socket options it set, owned from here; -1 for none. TLS,
+   * when asked for, runs over it; `connect_timeout_ms` then bounds only the handshake and
+   * `no_delay` is not applied. The descriptor is the library's from the call on, whatever the
+   * call answers: when it fails, the descriptor is closed. */
+  int connected_socket;
   /* A bound on resolving, connecting and the TLS handshake together; 0 for none. */
   uint32_t connect_timeout_ms;
   bool no_delay;
@@ -511,7 +545,8 @@ void wn_stream_free(wn_stream *stream);
 
 typedef struct wn_listen_options {
   /* As the server's: `host` and `port`, `unix_path`, or `listening_socket` (a descriptor already
-   * bound and listening, with whatever socket options the caller set, owned from here). */
+   * bound and listening, with whatever socket options the caller set, owned from here: the
+   * library's from the call on, whatever the call answers, and closed when it fails). */
   const uint8_t *host;
   size_t host_len;
   uint16_t port;

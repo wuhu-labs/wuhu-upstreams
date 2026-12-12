@@ -100,7 +100,7 @@ fn a_name_one_label_under_a_parent_name_gets_the_parents_identity() {
 }
 
 #[test]
-fn drain_lets_an_http2_connection_finish_its_requests_and_refuses_new_ones() {
+fn drain_lets_an_http2_connection_finish_its_requests_and_then_closes_it() {
     let (server, roots) = secure();
     let client = ClientConfig::new(roots).client();
     let target = secure_url(&server, "/");
@@ -109,8 +109,6 @@ fn drain_lets_an_http2_connection_finish_its_requests_and_refuses_new_ones() {
     unsafe { wn_server_drain(server.server) };
     request.respond_stream(200, &[], -1).ok();
     assert_eq!(exchange.answered().version, 20);
-    // GOAWAY has arrived by now or will: either way a later exchange is on another connection.
-    assert_ne!(round_trip(client, &server, &target), request.connection);
     request.write(b"late").wait().ok();
     request.finish();
     request.free();
@@ -118,8 +116,132 @@ fn drain_lets_an_http2_connection_finish_its_requests_and_refuses_new_ones() {
     exchange.free();
     let (closed, _) = server.event(CONNECTION_CLOSED);
     assert_eq!(closed, request.connection);
+    // The server still accepts: the next exchange is on a new connection.
+    assert_ne!(round_trip(client, &server, &target), request.connection);
     unsafe {
         wn_client_free(client);
+        wn_trust_free(roots);
+    }
+    server.free();
+}
+
+/// The kinds of every event the server recorded, once it has no connection left.
+#[track_caller]
+fn kinds_when_quiet(server: &TestServer) -> Vec<u32> {
+    assert!(eventually(std::time::Duration::from_secs(10), || {
+        server.connections() == 0
+    }));
+    let events = server.events();
+    let failures: Vec<_> = events.iter().filter(|e| e.0 == CONNECTION_ERROR).collect();
+    assert!(failures.is_empty(), "{failures:?}");
+    events.iter().map(|event| event.0).collect()
+}
+
+#[test]
+fn an_end_the_caller_asked_for_raises_no_connection_error() {
+    // Over HTTP/1.1 an abort and a failed body each close their connection.
+    let server = serve(ServerConfig::local());
+    let client = ClientConfig::new(Handle::NULL).client();
+    let target = format!("http://127.0.0.1:{}/", server.port);
+    for fail in [false, true] {
+        for answered in [false, true] {
+            let exchange = Ask::get(&target).send(client);
+            let request = server.request();
+            if answered {
+                request.respond_stream(200, &[], -1).ok();
+                request.write(b"hello").wait().ok();
+                assert_eq!(exchange.answered().status, 200);
+                assert_eq!(exchange.read().wait().ok().bytes, b"hello");
+            }
+            match fail {
+                true => request.fail(),
+                false => request.abort(),
+            }
+            request.free();
+            if answered || !fail {
+                let ended = match answered {
+                    true => exchange.read(),
+                    false => exchange.head(),
+                };
+                ended.wait().error(E_CLOSED);
+            }
+            exchange.free();
+        }
+    }
+    unsafe { wn_client_free(client) };
+    let kinds = kinds_when_quiet(&server);
+    assert_eq!(kinds.iter().filter(|kind| **kind == ACCEPTED).count(), 4);
+    assert_eq!(kinds.len(), 8, "an accept and a close each");
+    server.free();
+
+    // Over HTTP/2 they reset the stream and the connection goes on.
+    let (server, roots) = secure();
+    let client = ClientConfig::new(roots).client();
+    let target = secure_url(&server, "/");
+    let mut connection = None;
+    for fail in [false, true] {
+        let exchange = Ask::get(&target).send(client);
+        let request = server.request();
+        assert_eq!(
+            *connection.get_or_insert(request.connection),
+            request.connection
+        );
+        request.respond_stream(200, &[], -1).ok();
+        request.write(b"hello").wait().ok();
+        assert_eq!(exchange.answered().version, 20);
+        if fail {
+            request.fail();
+            assert_eq!(
+                exchange.read().wait().ok().bytes,
+                b"hello",
+                "the chunk written before the failure arrives before the reset"
+            );
+        } else {
+            assert_eq!(exchange.read().wait().ok().bytes, b"hello");
+            request.abort();
+        }
+        exchange.read().wait().error(E_CLOSED);
+        request.free();
+        exchange.free();
+    }
+    assert_eq!(server.connections(), 1);
+
+    // Connections closed under load, with requests of every kind in flight.
+    let old = ClientConfig {
+        http1_only: true,
+        ..ClientConfig::new(roots)
+    }
+    .client();
+    let mut exchanges = Vec::new();
+    let mut requests = Vec::new();
+    for at in 0..12 {
+        let asked = Ask::new("POST", &target, &[]).stream(-1);
+        let exchange = asked.send(if at % 2 == 0 { client } else { old });
+        let request = server.request();
+        if at % 3 != 0 {
+            request.respond_stream(200, &[], -1).ok();
+            request.write(&vec![b'x'; 100_000]).wait().ok();
+        }
+        if at % 4 == 0 {
+            exchange.write(&vec![b'u'; 100_000]).wait().ok();
+        }
+        exchanges.push(exchange);
+        requests.push(request);
+    }
+    unsafe { wn_server_close_connections(server.server) };
+    let kinds = kinds_when_quiet(&server);
+    assert_eq!(kinds.iter().filter(|kind| **kind == ACCEPTED).count(), 7);
+    assert_eq!(kinds.len(), 14, "an accept and a close each");
+    for request in &requests {
+        server.cancelled(request.number);
+        request.free();
+    }
+    for exchange in exchanges {
+        exchange.free();
+    }
+    unsafe {
+        wn_client_free(client);
+        wn_client_free(old);
         wn_trust_free(roots);
     }
     server.free();

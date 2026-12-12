@@ -18,7 +18,7 @@ use tokio::{
 
 use crate::{
     connect::{Dial, Io, Target, dial, timeout},
-    io::{Listen, Listening, Transport, listen, unix_path},
+    io::{Listen, Listening, Transport, adopt, connected, listen, unix_path},
     op::{
         Handle, Head, Outcome, WN_E_UNCLEAN_CLOSE, WN_IN, WN_OUT, answer, borrow, into_raw, lock,
         release, run, run_with, runtime, wn_callback, wn_result, wn_status,
@@ -229,6 +229,7 @@ pub struct wn_connect_options {
     port: u16,
     unix_path: *const u8,
     unix_path_len: usize,
+    connected_socket: c_int,
     connect_timeout_ms: u32,
     no_delay: bool,
     tls: bool,
@@ -241,16 +242,20 @@ pub struct wn_connect_options {
 
 /// # Safety
 /// As `wn_stream_connect`.
-unsafe fn connect_options(options: *const wn_connect_options) -> Result<Dial, Failure> {
+unsafe fn connect_options(
+    options: *const wn_connect_options,
+    adopted: Option<socket2::Socket>,
+) -> Result<Dial, Failure> {
     let options = unsafe { given(options) }?;
     let host = unsafe { slice(options.host, options.host_len) };
     let path = unsafe { slice(options.unix_path, options.unix_path_len) };
-    let target = match (host.is_empty(), path.is_empty()) {
-        (false, true) => Target::Host(utf8(host)?.to_owned(), options.port),
-        (true, false) => Target::Unix(unix_path(path)?.to_owned()),
+    let target = match (host.is_empty(), path.is_empty(), adopted) {
+        (false, true, None) => Target::Host(utf8(host)?.to_owned(), options.port),
+        (true, false, None) => Target::Unix(unix_path(path)?.to_owned()),
+        (true, true, Some(socket)) => Target::Connected(connected(socket)?),
         _ => {
             return Err(Failure::invalid(
-                "exactly one of host and unix_path says where to connect",
+                "exactly one of host, unix_path and connected_socket says where to connect",
             ));
         }
     };
@@ -278,9 +283,11 @@ pub unsafe extern "C" fn wn_stream_connect(
     options: *const wn_connect_options,
     out: *mut wn_result,
 ) -> wn_status {
+    // Taken before anything can fail: the descriptor is closed wherever the call ends.
+    let adopted = unsafe { options.as_ref().and_then(|o| adopt(o.connected_socket)) };
     unsafe {
         answer(out, || {
-            let options = match connect_options(options) {
+            let options = match connect_options(options, adopted) {
                 Ok(options) => options,
                 Err(failure) => return failure.into(),
             };
@@ -489,14 +496,16 @@ pub unsafe extern "C" fn wn_listener_bind(
     options: *const wn_listen_options,
     out: *mut wn_result,
 ) -> wn_status {
+    // Taken before anything can fail: the descriptor is closed wherever the call ends.
+    let adopted = unsafe { options.as_ref().and_then(|o| adopt(o.listening_socket)) };
     unsafe {
         answer(out, || {
             let bound = given(options).and_then(|options| {
-                let listening = listen(&Listen {
+                let listening = listen(Listen {
                     host: slice(options.host, options.host_len),
                     port: options.port,
                     unix_path: slice(options.unix_path, options.unix_path_len),
-                    listening_socket: options.listening_socket,
+                    adopted,
                     reuse_port: options.reuse_port,
                 })?;
                 Ok((listening, options.no_delay))

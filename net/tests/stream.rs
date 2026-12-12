@@ -452,3 +452,107 @@ fn a_listener_binds_a_name_at_its_first_address() {
         wn_listener_free(listener);
     }
 }
+
+#[test]
+fn a_stream_adopts_a_socket_its_caller_connected() {
+    // TCP, with a socket option of the caller's.
+    let (listener, port) = tcp_listener();
+    let socket = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+    socket.set_ttl(42).unwrap();
+    let local = socket.local_addr().unwrap().to_string();
+    let client = connecting(&ConnectOptions::connected(socket.into_raw_fd()));
+    let info = opened(client).ok().strings();
+    assert_eq!(info, [local, format!("127.0.0.1:{port}"), String::new()]);
+    let server = accept(listener).wait().ok().handle;
+    write(client, b"over an adopted socket").wait().ok();
+    assert_eq!(read_exactly(server, 22), b"over an adopted socket");
+    write(server, b"and back").wait().ok();
+    assert_eq!(read_exactly(client, 8), b"and back");
+    unsafe {
+        wn_stream_free(client);
+        wn_stream_free(server);
+        wn_listener_free(listener);
+    }
+
+    // A Unix socket.
+    let (ours, theirs) = std::os::unix::net::UnixStream::pair().unwrap();
+    let client = connecting(&ConnectOptions::connected(ours.into_raw_fd()));
+    opened(client).ok();
+    (&theirs).write_all(b"unix").unwrap();
+    assert_eq!(read_exactly(client, 4), b"unix");
+    unsafe { wn_stream_free(client) };
+
+    // TLS runs over it, and the connect timeout bounds the handshake.
+    let (chain, key) = identity(&["localhost"]);
+    let roots = trust(TRUST_ROOTS, &chain);
+    let (port, peer) = tls_peer(&chain, &key, 4, b"pong", true);
+    let socket = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+    let client =
+        connecting(&ConnectOptions::connected(socket.into_raw_fd()).tls(b"localhost", roots, b""));
+    opened(client).ok();
+    write(client, b"ping").wait().ok();
+    assert_eq!(read_exactly(client, 4), b"pong");
+    unsafe { wn_stream_free(client) };
+    peer.join().unwrap();
+    let silent = TcpListener::bind("127.0.0.1:0").unwrap();
+    let socket = std::net::TcpStream::connect(silent.local_addr().unwrap()).unwrap();
+    let mut options = ConnectOptions::connected(socket.into_raw_fd()).tls(b"localhost", roots, b"");
+    options.connect_timeout_ms = 50;
+    let client = connecting(&options);
+    opened(client).error(E_CONNECT_TIMEOUT);
+    unsafe {
+        wn_stream_free(client);
+        wn_trust_free(roots);
+    }
+}
+
+/// Whether the other end of `theirs` was closed: a read ends at once.
+fn closed_by_its_owner(mut theirs: std::os::unix::net::UnixStream) -> bool {
+    theirs
+        .set_read_timeout(Some(Duration::from_secs(10)))
+        .unwrap();
+    matches!(theirs.read(&mut [0; 1]), Ok(0))
+}
+
+#[test]
+fn a_descriptor_handed_over_is_closed_when_the_call_fails() {
+    // Not connected, not a stream, or beside another way to say where: refused, and closed.
+    let unconnected = socket2::Socket::new(socket2::Domain::IPV4, socket2::Type::STREAM, None);
+    let options = ConnectOptions::connected(unconnected.unwrap().into_raw_fd());
+    now(|out| unsafe { wn_stream_connect(&options, out) }).error(E_INVALID);
+    let datagram = UdpSocket::bind("127.0.0.1:0").unwrap();
+    datagram.connect("127.0.0.1:9").unwrap();
+    let options = ConnectOptions::connected(datagram.into_raw_fd());
+    now(|out| unsafe { wn_stream_connect(&options, out) }).error(E_INVALID);
+
+    let (ours, theirs) = std::os::unix::net::UnixStream::pair().unwrap();
+    let both = ConnectOptions {
+        connected_socket: ours.into_raw_fd(),
+        ..ConnectOptions::tcp(b"127.0.0.1", 1)
+    };
+    now(|out| unsafe { wn_stream_connect(&both, out) }).error(E_INVALID);
+    assert!(closed_by_its_owner(theirs));
+
+    let (ours, theirs) = std::os::unix::net::UnixStream::pair().unwrap();
+    let roots = trust(TRUST_ROOTS, &identity(&["localhost"]).0);
+    let nameless = ConnectOptions::connected(ours.into_raw_fd()).tls(b"", roots, b"");
+    now(|out| unsafe { wn_stream_connect(&nameless, out) }).error(E_INVALID);
+    assert!(closed_by_its_owner(theirs));
+    unsafe { wn_trust_free(roots) };
+
+    // The listener's rule is the same: here the descriptor comes beside a host.
+    let (ours, theirs) = std::os::unix::net::UnixStream::pair().unwrap();
+    let both = ListenOptions {
+        listening_socket: ours.into_raw_fd(),
+        ..ListenOptions::tcp("127.0.0.1", 0)
+    };
+    now(|out| unsafe { wn_listener_bind(&both, out) }).error(E_INVALID);
+    assert!(closed_by_its_owner(theirs));
+
+    // -1 is none, 0 is a descriptor like any other: beside a host it is refused.
+    let none = ConnectOptions {
+        connected_socket: -1,
+        ..ConnectOptions::unix(b"")
+    };
+    now(|out| unsafe { wn_stream_connect(&none, out) }).error(E_INVALID);
+}

@@ -885,3 +885,114 @@ fn a_server_may_be_freed_from_inside_its_own_callback() {
         .load(Ordering::SeqCst)
         == 1));
 }
+
+#[test]
+fn a_failed_response_body_reaches_the_peer_as_far_as_it_was_written() {
+    let server = serve(ServerConfig::local());
+    let mut wire = Wire::connect(server.port);
+    wire.send("GET / HTTP/1.1\r\nHost: x\r\n\r\n");
+    let request = server.request();
+    request.respond_stream(200, &[], -1).ok();
+    request.write(b"hello").wait().ok();
+    request.fail();
+    request.write(b"late").wait().error(E_STATE);
+    request.fail();
+    request.abort();
+    let head = wire.head().unwrap();
+    assert_eq!(head.header("transfer-encoding"), Some("chunked"));
+    assert_eq!(wire.chunk().unwrap(), b"hello");
+    assert!(wire.ended(), "closed without the terminating chunk");
+    request.free();
+    assert!(eventually(Duration::from_secs(10), || server.connections() == 0));
+    assert_eq!(server.cancellations(request.number), 0);
+
+    // With a peer that reads nothing until the body failed: every chunk whose write completed
+    // arrives, in order, and then the end.
+    let mut wire = Wire::connect(server.port);
+    wire.send("GET / HTTP/1.1\r\nHost: x\r\n\r\n");
+    let request = server.request();
+    request.respond_stream(200, &[], -1).ok();
+    let chunk = vec![b'f'; 256 * 1024];
+    let mut given = 0usize;
+    let stalled = loop {
+        let writing = request.write(&chunk);
+        if writing.wait_for(Duration::from_millis(100)).is_none() {
+            break writing;
+        }
+        writing.wait().ok();
+        given += chunk.len();
+        assert!(given < (1 << 30), "the connection never pushed back");
+    };
+    unsafe { wn_cancel(request.request, OUT) };
+    stalled.wait().status(CANCELLED);
+    request.fail();
+    request.free();
+    wire.head().unwrap();
+    let mut read = 0;
+    while let Some(chunk) = wire.chunk() {
+        assert!(!chunk.is_empty(), "no terminating chunk");
+        assert!(chunk.iter().all(|byte| *byte == b'f'));
+        read += chunk.len();
+    }
+    assert_eq!(read, given);
+    assert!(wire.ended());
+
+    // A body that failed before any chunk: the head, then the end.
+    let mut wire = Wire::connect(server.port);
+    wire.send("GET / HTTP/1.1\r\nHost: x\r\n\r\n");
+    let request = server.request();
+    request.respond_stream(200, &[], 5).ok();
+    request.fail();
+    request.free();
+    assert_eq!(wire.head().unwrap().header("content-length"), Some("5"));
+    assert!(wire.ended());
+
+    assert!(eventually(Duration::from_secs(10), || server.connections() == 0));
+    let kinds: Vec<u32> = server.events().iter().map(|event| event.0).collect();
+    assert_eq!(
+        kinds,
+        [
+            ACCEPTED,
+            CONNECTION_CLOSED,
+            ACCEPTED,
+            CONNECTION_CLOSED,
+            ACCEPTED,
+            CONNECTION_CLOSED
+        ],
+        "{:?}",
+        server.events()
+    );
+    server.free();
+}
+
+#[test]
+fn a_descriptor_handed_to_a_server_is_closed_when_the_bind_fails() {
+    for with_callbacks in [false, true] {
+        let (ours, mut theirs) = std::os::unix::net::UnixStream::pair().unwrap();
+        // Beside a host, and (first) without on_request.
+        let mut config = ServerConfig {
+            listening_socket: ours.into_raw_fd(),
+            ..ServerConfig::local()
+        };
+        if with_callbacks {
+            unsafe extern "C" fn on_request(
+                _: *mut c_void,
+                _: Handle,
+                _: u64,
+                _: WnBuffer,
+                _: bool,
+            ) -> *mut c_void {
+                std::ptr::null_mut()
+            }
+            config.callbacks.on_request = Some(on_request);
+        }
+        now(|out| unsafe { wn_server_bind(&config, out) }).error(E_INVALID);
+        theirs
+            .set_read_timeout(Some(Duration::from_secs(10)))
+            .unwrap();
+        assert!(matches!(
+            std::io::Read::read(&mut theirs, &mut [0; 1]),
+            Ok(0)
+        ));
+    }
+}

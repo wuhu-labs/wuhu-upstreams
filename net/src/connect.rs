@@ -108,6 +108,8 @@ pub enum Target {
     Host(String, u16),
     Address(SocketAddr),
     Unix(PathBuf),
+    /// A stream the caller connected itself.
+    Connected(Transport),
 }
 
 pub struct Dial {
@@ -144,19 +146,21 @@ fn refused(error: &io::Error) -> Failure {
 }
 
 async fn connect(dial: Dial) -> Result<Io, Failure> {
-    let transport = match &dial.target {
+    let transport = match dial.target {
+        Target::Connected(transport) => transport,
         Target::Unix(path) => {
             Transport::Unix(UnixStream::connect(path).await.map_err(|e| refused(&e))?)
         }
-        Target::Address(address) => tcp(&[*address], dial.no_delay).await?,
+        Target::Address(address) => tcp(&[address], dial.no_delay).await?,
         Target::Host(host, port) => {
+            let host = host.as_str();
             let bare = host
                 .strip_prefix('[')
                 .and_then(|h| h.strip_suffix(']'))
                 .unwrap_or(host);
             let addresses: Vec<SocketAddr> = match bare.parse() {
-                Ok(ip) => vec![SocketAddr::new(ip, *port)],
-                Err(_) => tokio::net::lookup_host((bare, *port))
+                Ok(ip) => vec![SocketAddr::new(ip, port)],
+                Err(_) => tokio::net::lookup_host((bare, port))
                     .await
                     .map_err(|e| Failure::new(WN_E_RESOLVE, 0, format!("resolve {host}: {e}")))?
                     .collect(),

@@ -87,6 +87,7 @@ pub struct ConnectOptions {
     pub port: u16,
     pub unix_path: *const u8,
     pub unix_path_len: usize,
+    pub connected_socket: c_int,
     pub connect_timeout_ms: u32,
     pub no_delay: bool,
     pub tls: bool,
@@ -568,6 +569,7 @@ unsafe extern "C" {
         cb: Option<Callback>,
     ) -> u32;
     pub fn wn_request_finish(request: Handle);
+    pub fn wn_request_fail(request: Handle);
     pub fn wn_request_abort(request: Handle);
     pub fn wn_request_free(request: Handle);
 }
@@ -648,6 +650,14 @@ impl Arrived {
 
     pub fn finish(&self) {
         unsafe { wn_request_finish(self.request) }
+    }
+
+    pub fn fail(&self) {
+        unsafe { wn_request_fail(self.request) }
+    }
+
+    pub fn abort(&self) {
+        unsafe { wn_request_abort(self.request) }
     }
 
     pub fn free(&self) {
@@ -835,6 +845,12 @@ impl TestServer {
             .filter(|e| e.1 == connection)
             .map(|e| e.0)
             .collect()
+    }
+
+    /// Every event recorded and not taken, as its kind and text.
+    pub fn events(&self) -> Vec<(u32, Vec<String>)> {
+        let events = self.recorded.events.lock().unwrap();
+        events.iter().map(|e| (e.0, e.2.clone())).collect()
     }
 
     pub fn connections(&self) -> u64 {
@@ -1053,6 +1069,7 @@ impl ConnectOptions {
             port,
             unix_path: ptr::null(),
             unix_path_len: 0,
+            connected_socket: -1,
             connect_timeout_ms: 0,
             no_delay: true,
             tls: false,
@@ -1069,6 +1086,15 @@ impl ConnectOptions {
             host_len: 0,
             unix_path: path.as_ptr(),
             unix_path_len: path.len(),
+            ..Self::tcp(b"", 0)
+        }
+    }
+
+    /// Over a descriptor the caller connected, which the library owns from the call on.
+    pub fn connected(socket: c_int) -> Self {
+        ConnectOptions {
+            host_len: 0,
+            connected_socket: socket,
             ..Self::tcp(b"", 0)
         }
     }

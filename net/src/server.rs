@@ -44,7 +44,7 @@ use tokio_rustls::{TlsAcceptor, TlsStream};
 use crate::{
     connect::{Io, timeout},
     http::{Patience, head_list, header_map, hyper_failure, version_text},
-    io::{Listen, Listening, Transport, listen},
+    io::{Listen, Listening, Transport, adopt, listen},
     op::{
         Handle, Head, Outcome, WN_E_BODY_TOO_LARGE, WN_E_CLOSED, WN_E_READ_TIMEOUT, WN_IN, WN_OUT,
         answer, borrow, guard, into_raw, lock, release, run, run_with, runtime, wn_buffer,
@@ -398,9 +398,58 @@ struct Activity {
     head_begun: AtomicBool,
     requests: AtomicUsize,
     changed: Notify,
+    /// How many times hyper flushed the stream, which it does once it has written all it had.
+    flushes: AtomicU64,
+    flush_awaited: AtomicBool,
+    flush_waiters: Mutex<Vec<Waker>>,
+    /// The task that runs the connection, which is the one that flushes.
+    driver: Mutex<Option<Waker>>,
 }
 
 impl Activity {
+    fn driven(&self, cx: &Context<'_>) {
+        let mut driver = lock(&self.driver);
+        if !driver
+            .as_ref()
+            .is_some_and(|waker| waker.will_wake(cx.waker()))
+        {
+            *driver = Some(cx.waker().clone());
+        }
+    }
+
+    /// The flush count now, having asked the connection for one more turn: every turn of
+    /// hyper's ends with a flush, which comes back once all that was queued is written.
+    fn flush_wanted(&self) -> u64 {
+        let seen = self.flushes.load(Ordering::SeqCst);
+        if let Some(driver) = &*lock(&self.driver) {
+            driver.wake_by_ref();
+        }
+        seen
+    }
+
+    fn flushed(&self) {
+        self.flushes.fetch_add(1, Ordering::SeqCst);
+        if self.flush_awaited.swap(false, Ordering::SeqCst) {
+            for waiter in lock(&self.flush_waiters).drain(..) {
+                waiter.wake();
+            }
+        }
+    }
+
+    /// Ready once a flush came after the `seen`th.
+    fn poll_flushed(&self, seen: u64, cx: &mut Context<'_>) -> Poll<()> {
+        if self.flushes.load(Ordering::SeqCst) > seen {
+            return Poll::Ready(());
+        }
+        lock(&self.flush_waiters).push(cx.waker().clone());
+        self.flush_awaited.store(true, Ordering::SeqCst);
+        if self.flushes.load(Ordering::SeqCst) > seen {
+            Poll::Ready(())
+        } else {
+            Poll::Pending
+        }
+    }
+
     fn now(&self) -> u64 {
         self.epoch.elapsed().as_millis() as u64
     }
@@ -484,6 +533,7 @@ impl AsyncRead for Tracked {
         cx: &mut Context<'_>,
         buf: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
+        self.activity.driven(cx);
         let before = buf.filled().len();
         let read = Pin::new(&mut self.io).poll_read(cx, buf);
         if buf.filled().len() > before {
@@ -515,7 +565,12 @@ impl AsyncWrite for Tracked {
     }
 
     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.io).poll_flush(cx)
+        self.activity.driven(cx);
+        let flushed = Pin::new(&mut self.io).poll_flush(cx);
+        if matches!(flushed, Poll::Ready(Ok(()))) {
+            self.activity.flushed();
+        }
+        flushed
     }
 
     fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
@@ -623,6 +678,10 @@ async fn connection(shared: Arc<Shared>, transport: Transport) {
         head_begun: AtomicBool::new(false),
         requests: AtomicUsize::new(0),
         changed: Notify::new(),
+        flushes: AtomicU64::new(0),
+        flush_awaited: AtomicBool::new(false),
+        flush_waiters: Mutex::new(Vec::new()),
+        driver: Mutex::new(None),
     });
     let connection = Arc::new(Connection {
         shared: shared.clone(),
@@ -676,6 +735,19 @@ async fn connection(shared: Arc<Shared>, transport: Transport) {
     drop(life);
 }
 
+/// Whether a connection ended because a request was aborted or its response failed by its
+/// handler: an end the caller asked for.
+fn asked_for(error: &hyper::Error) -> bool {
+    let mut cause = std::error::Error::source(error);
+    while let Some(inner) = cause {
+        if inner.is::<Aborted>() {
+            return true;
+        }
+        cause = inner.source();
+    }
+    false
+}
+
 /// Runs a hyper connection to its end under the server's signals and the timeouts.
 async fn drive<C>(
     serving: C,
@@ -694,7 +766,10 @@ where
     loop {
         tokio::select! {
             ended = serving.as_mut() => {
-                return ended.map_err(|error| hyper_failure(&error).message);
+                return match ended {
+                    Err(error) if !asked_for(&error) => Err(hyper_failure(&error).message),
+                    _ => Ok(()),
+                };
             }
             level = connection.control.above(seen) => {
                 if level == CLOSE {
@@ -910,7 +985,9 @@ pub struct ResponseBody {
     body: Body,
     /// The request of a streamed body: dropped before its writer finished, the peer is gone.
     request: Option<Arc<Request>>,
-    _in_progress: Option<InProgress>,
+    in_progress: Option<InProgress>,
+    /// The flush count when a failed body had nothing more to give.
+    failed_at: Option<u64>,
 }
 
 impl ResponseBody {
@@ -918,7 +995,8 @@ impl ResponseBody {
         ResponseBody {
             body,
             request: None,
-            _in_progress: None,
+            in_progress: None,
+            failed_at: None,
         }
     }
 }
@@ -931,7 +1009,20 @@ impl http_body::Body for ResponseBody {
         mut self: Pin<&mut Self>,
         cx: &mut Context<'_>,
     ) -> Poll<Option<Result<Frame<Bytes>, Aborted>>> {
-        Pin::new(&mut self.body).poll_frame(cx)
+        let polled = Pin::new(&mut self.body).poll_frame(cx);
+        let failed = matches!(&self.body, Body::Stream { pipe, .. } if pipe.failed());
+        if let (Poll::Ready(Some(Err(_))), true, Some(in_progress)) =
+            (&polled, failed, &self.in_progress)
+        {
+            // hyper drops what it has not written when the body fails, so a body its writer
+            // failed says so only after a flush that began after its last chunk was taken.
+            let activity = in_progress.0.clone();
+            let seen = *self
+                .failed_at
+                .get_or_insert_with(|| activity.flush_wanted());
+            std::task::ready!(activity.poll_flushed(seen, cx));
+        }
+        polled
     }
 
     fn is_end_stream(&self) -> bool {
@@ -945,10 +1036,11 @@ impl http_body::Body for ResponseBody {
 
 impl Drop for ResponseBody {
     fn drop(&mut self) {
-        if let (Body::Stream { pipe, .. }, Some(request)) = (&self.body, &self.request)
-            && !pipe.ended()
-            && !self.body.is_end_stream()
-        {
+        let unfinished = matches!(&self.body, Body::Stream { pipe, .. } if !pipe.ended())
+            && !self.body.is_end_stream();
+        // The body goes first: a write made from `on_cancelled` on already finds the peer gone.
+        self.body = Body::Empty;
+        if let (true, Some(request)) = (unfinished, &self.request) {
             request.cancelled();
         }
     }
@@ -967,7 +1059,7 @@ impl Drop for Unanswered {
 
 fn refusal(status: StatusCode, in_progress: InProgress) -> Response<ResponseBody> {
     let mut body = ResponseBody::new(Body::Empty);
-    body._in_progress = Some(in_progress);
+    body.in_progress = Some(in_progress);
     let mut response = Response::new(body);
     *response.status_mut() = status;
     response
@@ -1081,7 +1173,7 @@ async fn serve(
     match answer {
         Ok(Ok(mut response)) => {
             let body = response.body_mut();
-            body._in_progress = Some(in_progress);
+            body.in_progress = Some(in_progress);
             if matches!(body.body, Body::Stream { .. }) {
                 body.request = Some(handle);
             }
@@ -1249,6 +1341,21 @@ pub unsafe extern "C" fn wn_request_finish(request: *const Request) {
 /// # Safety
 /// As the header says.
 #[unsafe(no_mangle)]
+pub unsafe extern "C" fn wn_request_fail(request: *const Request) {
+    guard((), || {
+        let request = unsafe { &*request };
+        let mut answer = lock(&request.answer);
+        if let Answer::Streaming(pipe) = &*answer {
+            request.settle();
+            pipe.fail();
+            *answer = Answer::Complete;
+        }
+    })
+}
+
+/// # Safety
+/// As the header says.
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn wn_request_abort(request: *const Request) {
     guard((), || unsafe { &*request }.end(false))
 }
@@ -1288,7 +1395,10 @@ impl Server {
 
 /// # Safety
 /// As `wn_server_bind`.
-unsafe fn bind(config: *const wn_server_config) -> Result<(Arc<Server>, String), Failure> {
+unsafe fn bind(
+    config: *const wn_server_config,
+    adopted: Option<socket2::Socket>,
+) -> Result<(Arc<Server>, String), Failure> {
     let config = unsafe { given(config) }?;
     if config.callbacks.on_request.is_none() {
         return Err(Failure::invalid("a server needs on_request"));
@@ -1299,11 +1409,11 @@ unsafe fn bind(config: *const wn_server_config) -> Result<(Arc<Server>, String),
     } else {
         Some(tls(tls_list)?)
     };
-    let listening = listen(&Listen {
+    let listening = listen(Listen {
         host: unsafe { slice(config.host, config.host_len) },
         port: config.port,
         unix_path: unsafe { slice(config.unix_path, config.unix_path_len) },
-        listening_socket: config.listening_socket,
+        adopted,
         reuse_port: config.reuse_port,
     })?;
     let address = listening.address();
@@ -1350,8 +1460,14 @@ pub unsafe extern "C" fn wn_server_bind(
     config: *const wn_server_config,
     out: *mut wn_result,
 ) -> wn_status {
+    // Taken before anything can fail: the descriptor is closed wherever the call ends.
+    let adopted = unsafe {
+        config
+            .as_ref()
+            .and_then(|config| adopt(config.listening_socket))
+    };
     unsafe {
-        answer(out, || match bind(config) {
+        answer(out, || match bind(config, adopted) {
             Ok((server, address)) => Outcome::handle(into_raw(server), Bytes::from(address)),
             Err(failure) => failure.into(),
         })
