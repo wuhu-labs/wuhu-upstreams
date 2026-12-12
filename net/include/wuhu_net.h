@@ -18,10 +18,11 @@
  * the peer's end, until the peer has sent nothing for one second after acknowledging all that
  * was written, or for thirty seconds in all, and only then closes the descriptor;
  * WN_SERVER_CONNECTION_CLOSED follows that. So what it wrote whole is the peer's whole.
- * wn_*_abort, wn_server_close_connections and the frees close at once. What is unacknowledged
- * is asked of the system (SIOCOUTQ on Linux, where a Unix socket answers what its peer has not
- * read; SO_NWRITE on Apple platforms); a transport for which the system has no answer counts
- * as acknowledged, so the idle second alone applies to it.
+ * wn_*_abort, wn_server_close_connections and the frees close at once, except that
+ * wn_websocket_free lets a close under way finish (see there). What is unacknowledged is asked
+ * of the system (SIOCOUTQ on Linux, where a Unix socket answers what its peer has not read;
+ * SO_NWRITE on Apple platforms); a transport for which the system has no answer counts as
+ * acknowledged, so the idle second alone applies to it.
  *
  * Asynchronous operations take a result to fill, a context and a callback:
  *
@@ -283,13 +284,16 @@ typedef struct wn_websocket_config {
   /* The largest frame and the largest message (after reassembly) accepted; a larger one fails
    * the connection with close code 1009 and the receive with WN_E_MESSAGE_TOO_LARGE. The library
    * then proceeds as after wn_websocket_close with 1009: it waits for the peer's close frame up
-   * to close_timeout_ms and closes the transport; the caller only frees. */
+   * to close_timeout_ms and closes the transport; the caller only frees. 0 for either bounds
+   * nothing. */
   uint64_t max_frame_bytes;
   uint64_t max_message_bytes;
   /* Bytes of sent messages, frame headers included, that may be queued unwritten while
    * wn_websocket_send still completes at once. */
   uint32_t send_buffer_bytes;
-  /* How long wn_websocket_close waits for the peer's close frame before the transport closes. */
+  /* How long a close may take from its close frame to the closed transport: the wait for the
+   * peer's close frame and the two steps of closing the transport. Past it the transport is
+   * closed outright. 0 is no bound. */
   uint32_t close_timeout_ms;
 } wn_websocket_config;
 
@@ -309,9 +313,11 @@ typedef struct wn_websocket_request {
   wn_websocket_config config;
 } wn_websocket_request;
 
-/* Starts connecting. handle: the wn_websocket, on which wn_websocket_opened says how it went. */
+/* Starts connecting. handle: the wn_websocket, on which wn_websocket_opened says how it went.
+ * Sends and a close made before the handshake ended are queued and go out once it has. */
 wn_status wn_websocket_connect(const wn_websocket_request *request, wn_result *out);
-/* Completes when the handshake has. buffer: the response's header list. */
+/* Completes when the handshake has. buffer: the response's header list; on a WebSocket made by
+ * wn_request_upgrade it completes at once, with an empty list. */
 wn_status wn_websocket_opened(wn_websocket *websocket, wn_result *out, void *context, wn_callback callback);
 
 typedef enum wn_message_kind {
@@ -327,7 +333,9 @@ typedef enum wn_message_kind {
  * peer (code 0, empty buffer). A ping is answered by the library, and neither it nor a pong is
  * delivered; while the transport is not taking bytes at most one pong waits, the latest ping's,
  * so a peer that pings without reading queues nothing more. The socket is read only to answer
- * this call, so a caller that stops asking stops the peer. */
+ * this call, so a caller that stops asking stops the peer. A peer that breaks the protocol is
+ * sent a close frame (1002, or 1007 for text that is not UTF-8) and the transport is closed as
+ * after any close; this receive and every later one is WN_ERROR, WN_E_PROTOCOL. */
 wn_status wn_websocket_receive(wn_websocket *websocket, wn_result *out, void *context, wn_callback callback);
 
 /* With this flag a send completes only when its bytes were written to the transport. */
@@ -337,7 +345,9 @@ wn_status wn_websocket_receive(wn_websocket *websocket, wn_result *out, void *co
  * unwritten bytes stay within send_buffer_bytes, otherwise when its own bytes were written. Sends
  * are written in the order they were made. More than one may be pending, the exception to one
  * operation per slot: wn_cancel then ends the wait of every pending send, and their messages
- * stay queued. */
+ * stay queued. WN_E_INVALID, and nothing is sent, for text that is not UTF-8, a ping or pong of
+ * more than 125 bytes or another kind; WN_E_STATE once a close frame was sent or received;
+ * WN_E_CLOSED once the transport broke, which is also how sends still unwritten then end. */
 wn_status wn_websocket_send(wn_websocket *websocket, wn_message_kind kind, const uint8_t *bytes, size_t len, uint32_t flags, wn_result *out, void *context, wn_callback callback);
 
 /* Sends a close frame and completes when the peer's arrived or close_timeout_ms passed;
@@ -350,13 +360,20 @@ wn_status wn_websocket_send(wn_websocket *websocket, wn_message_kind kind, const
  * wn_websocket_close's included: the close itself goes on (its frame stays queued or sent, the
  * transport closes when the peer's frame arrives or close_timeout_ms passes). When the peer's
  * close frame arrives first, the library answers it with a close frame of the same code and
- * closes the transport once that is written or close_timeout_ms passed. A wn_websocket_close
- * made after a close frame was sent or received sends no second frame and completes when the
- * transport has closed. */
+ * no reason, and closes the transport once that is written or close_timeout_ms passed. A
+ * wn_websocket_close made after a close frame was sent or received sends no second frame and
+ * completes when the transport has closed. WN_E_INVALID, and nothing is sent, for a code other
+ * than 0, 1000 to 1003, 1007 to 1014 and 3000 to 4999, and for a reason that is not UTF-8 or is
+ * longer than 123 bytes. */
 wn_status wn_websocket_close(wn_websocket *websocket, uint16_t code, const uint8_t *reason, size_t reason_len, wn_result *out, void *context, wn_callback callback);
 
 /* Closes the transport without a close frame. */
 void wn_websocket_abort(wn_websocket *websocket);
+/* Closes the transport at once, as wn_websocket_abort does, except that a close under way is
+ * finished in the background, within close_timeout_ms, so its close frame still reaches the
+ * peer. A close under way is any close frame of ours queued or sent: wn_websocket_close's, the
+ * answer to the peer's, or the one after a message too large or a broken protocol. With a
+ * close_timeout_ms of 0, which bounds nothing, the free closes at once. */
 void wn_websocket_free(wn_websocket *websocket);
 
 /* ---- HTTP server ------------------------------------------------------------------------ */
@@ -371,7 +388,8 @@ typedef enum wn_server_event_kind {
   /* A connection failed (accept, TLS handshake, a broken request, a timeout). text: a string list
    * of one message. A failed accept has connection 0. An end the caller asked for
    * (wn_request_abort, wn_request_fail, wn_server_drain, wn_server_close_connections,
-   * wn_server_free) is not a failure and raises none. */
+   * wn_server_free) is not a failure and raises none. A peer that leaves in the middle of a
+   * request over HTTP/1.1 raises one, beside that request's on_cancelled. */
   WN_SERVER_CONNECTION_ERROR = 2,
   /* A connection is gone; no event names it again. */
   WN_SERVER_CONNECTION_CLOSED = 3,
@@ -492,13 +510,16 @@ void wn_request_finish(wn_request *request);
 /* Ends a streamed response body as failed, in the order of its chunks: those already given
  * to wn_request_write are written first, then over HTTP/1.1 the connection closes without
  * the terminating chunk and over HTTP/2 the stream is reset. Like wn_request_finish it
- * returns at once and waits for nobody. */
+ * returns at once and waits for nobody. On a response that is not being streamed (answered
+ * whole, finished, or not answered) it does nothing. */
 void wn_request_fail(wn_request *request);
 
 /* Answers 101 to a WebSocket handshake (the library adds Upgrade, Connection and
  * Sec-WebSocket-Accept; `headers` is a header list to add, a Sec-WebSocket-Protocol among them)
  * and takes the connection over. handle: the wn_websocket. WN_E_STATE when the request is not a
- * WebSocket handshake over HTTP/1.1 or was answered. */
+ * WebSocket handshake over HTTP/1.1 or was answered. A WebSocket handshake is a GET over
+ * HTTP/1.1 with Upgrade: websocket, Connection: upgrade, Sec-WebSocket-Version: 13 and a
+ * Sec-WebSocket-Key. */
 wn_status wn_request_upgrade(wn_request *request, const uint8_t *headers, size_t headers_len, const wn_websocket_config *config, wn_result *out);
 
 /* Ends the request without completing a response: over HTTP/1.1 the connection closes, over
