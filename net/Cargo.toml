@@ -1,0 +1,37 @@
+[package]
+name = "wuhu_net"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+arc-swap = "1.9.5"
+bytes = "1.12.2"
+futures-util = { version = "0.3.34", default-features = false, features = ["std", "sink"] }
+# Named only to read its errors out of hyper's.
+h2 = "0.4.21"
+http = "1.5.0"
+http-body = "1.1.0"
+http-body-util = "0.1.5"
+hyper = { version = "1.13.0", features = ["client", "server", "http1", "http2"] }
+# Named for one question to a socket: what it wrote that its peer has not acknowledged.
+libc = "0.2.191"
+hyper-util = { version = "0.1.21", features = ["client-legacy", "server-auto", "server-graceful", "http1", "http2", "tokio"] }
+# ring, named to every config builder: the process default belongs to whoever else is linked in.
+rustls = { version = "0.23.46", default-features = false, features = ["ring", "std", "tls12"] }
+rustls-platform-verifier = "0.7.1"
+socket2 = { version = "0.6.5", features = ["all"] }
+tokio = { version = "1.54.1", features = ["rt-multi-thread", "net", "sync", "time", "io-util", "macros"] }
+tower-service = "0.3.3"
+tokio-rustls = { version = "0.26.6", default-features = false, features = ["ring", "tls12"] }
+tungstenite = { version = "0.30.0", default-features = false, features = ["handshake"] }
+
+[dev-dependencies]
+tokio = { version = "1.54.1", features = ["test-util"] }
+rcgen = "0.14.10"
+
+[lib]
+crate-type = ["staticlib", "rlib"]
+
+[profile.release]
+panic = "unwind"
+strip = "debuginfo"

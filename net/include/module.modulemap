@@ -1,0 +1,4 @@
+module CWuhuNet {
+    header "wuhu_net.h"
+    export *
+}
