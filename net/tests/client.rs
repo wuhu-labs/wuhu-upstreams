@@ -337,6 +337,14 @@ fn a_pinned_host_goes_to_its_address_under_its_own_name() {
     request.free();
     assert_eq!(exchange.answered().status, 200);
     exchange.free();
+    // Whatever the case of either spelling.
+    let shouted = format!("https://PINNED.Test:{}/", server.port);
+    let exchange = Ask::get(&shouted).send(client);
+    let request = server.request();
+    request.respond(204, &[], b"").ok();
+    request.free();
+    assert_eq!(exchange.answered().status, 204);
+    exchange.free();
     unsafe { wn_client_free(client) };
 
     let client = ClientConfig::new(roots).client();

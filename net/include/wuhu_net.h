@@ -205,7 +205,8 @@ typedef struct wn_client_config {
   uint32_t http2_keepalive_timeout_ms;
   bool http1_only;
   /* A string list of host, address pairs: a connection for `host` goes to that IP address (the
-   * URL's port, name and certificate checks unchanged) without resolving the name. */
+   * URL's port, name and certificate checks unchanged) without resolving the name. A host is
+   * matched whatever its case, in the list and in the URL. */
   const uint8_t *pinned;
   size_t pinned_len;
 } wn_client_config;
