@@ -13,6 +13,8 @@ http = "1.5.0"
 http-body = "1.1.0"
 http-body-util = "0.1.5"
 hyper = { version = "1.13.0", features = ["client", "server", "http1", "http2"] }
+# Named for one question to a socket: what it wrote that its peer has not acknowledged.
+libc = "0.2.191"
 hyper-util = { version = "0.1.21", features = ["client-legacy", "server-auto", "server-graceful", "http1", "http2", "tokio"] }
 # ring, named to every config builder: the process default belongs to whoever else is linked in.
 rustls = { version = "0.23.46", default-features = false, features = ["ring", "std", "tls12"] }
@@ -25,7 +27,6 @@ tungstenite = { version = "0.30.0", default-features = false, features = ["hands
 
 [dev-dependencies]
 tokio = { version = "1.54.1", features = ["test-util"] }
-libc = "0.2.191"
 rcgen = "0.14.10"
 
 [lib]

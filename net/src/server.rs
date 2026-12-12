@@ -6,6 +6,7 @@ use std::{
     ffi::{c_int, c_void},
     future::Future,
     io,
+    os::fd::RawFd,
     pin::Pin,
     sync::{
         Arc, Condvar, Mutex, Weak,
@@ -34,7 +35,7 @@ use rustls::{
     sign::CertifiedKey,
 };
 use tokio::{
-    io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf},
+    io::{AsyncRead, AsyncWrite, AsyncWriteExt, ReadBuf},
     sync::{Notify, oneshot},
     task::AbortHandle,
     time::Instant,
@@ -45,6 +46,7 @@ use crate::{
     connect::{Io, timeout},
     http::{Patience, head_list, header_map, hyper_failure, version_text},
     io::{Listen, Listening, Transport, adopt, listen},
+    linger::Linger,
     op::{
         Handle, Head, Outcome, WN_E_BODY_TOO_LARGE, WN_E_CLOSED, WN_E_READ_TIMEOUT, WN_IN, WN_OUT,
         answer, borrow, guard, into_raw, lock, release, run, run_with, runtime, wn_buffer,
@@ -220,6 +222,8 @@ pub struct Control {
     changed: Notify,
     /// Closes the transport of a connection a WebSocket took over.
     upgraded: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
+    /// A request's abort is ending the connection (HTTP/1.1): it closes at once.
+    at_once: AtomicBool,
 }
 
 impl Control {
@@ -371,6 +375,9 @@ pub struct Life {
     shared: Arc<Shared>,
     id: u64,
     pub control: Arc<Control>,
+    /// The connection's socket, open for as long as its stream is held by hyper or by the
+    /// WebSocket that took it over.
+    pub socket: RawFd,
 }
 
 impl Drop for Life {
@@ -406,16 +413,7 @@ struct Activity {
     flush_waiters: Mutex<Vec<Waker>>,
     /// The task that runs the connection, which is the one that flushes.
     driver: Mutex<Option<Waker>>,
-    /// When a byte was last written, in milliseconds after `epoch`; `NEVER` before the first.
-    last_write: AtomicU64,
 }
-
-const NEVER: u64 = u64::MAX;
-
-/// For how long a connection that ended by itself is read after it last wrote, and for how
-/// long at most: see `linger`.
-const LINGER_QUIET: Duration = Duration::from_secs(2);
-const LINGER_LONGEST: Duration = Duration::from_secs(30);
 
 impl Activity {
     fn driven(&self, cx: &Context<'_>) {
@@ -463,18 +461,6 @@ impl Activity {
 
     fn now(&self) -> u64 {
         self.epoch.elapsed().as_millis() as u64
-    }
-
-    fn wrote(&self, written: &Poll<io::Result<usize>>) {
-        if let Poll::Ready(Ok(1..)) = written {
-            self.last_write.store(self.now(), Ordering::Relaxed);
-        }
-    }
-
-    /// Whether what was written last may still be on its way to the peer.
-    fn wrote_lately(&self) -> bool {
-        let last = self.last_write.load(Ordering::Relaxed);
-        last != NEVER && self.now().saturating_sub(last) < LINGER_QUIET.as_millis() as u64
     }
 
     fn read(&self) {
@@ -544,7 +530,7 @@ async fn watch(activity: &Activity, limits: &Limits, h2: bool) -> Expired {
 }
 
 /// Where a connection's stream is left by whoever had it last, hyper or the WebSocket that
-/// took it over: its task closes it from here, with patience when that is called for. A TLS
+/// took it over: the connection's task closes it from here in two steps (`linger`). A TLS
 /// stream nobody took still sends close_notify, if the socket takes it at once.
 struct Left(Mutex<Option<Io>>);
 
@@ -559,7 +545,7 @@ impl Drop for Left {
     }
 }
 
-/// The connection's stream as hyper reads it: reads and writes are noted for the timeouts.
+/// The connection's stream as hyper reads it: reads are noted for the timeouts.
 struct Tracked {
     /// There until the drop, which leaves it in `left`.
     io: Option<Io>,
@@ -595,9 +581,7 @@ impl AsyncWrite for Tracked {
         cx: &mut Context<'_>,
         buf: &[u8],
     ) -> Poll<io::Result<usize>> {
-        let written = self.io().poll_write(cx, buf);
-        self.activity.wrote(&written);
-        written
+        self.io().poll_write(cx, buf)
     }
 
     fn poll_write_vectored(
@@ -605,9 +589,7 @@ impl AsyncWrite for Tracked {
         cx: &mut Context<'_>,
         bufs: &[io::IoSlice<'_>],
     ) -> Poll<io::Result<usize>> {
-        let written = self.io().poll_write_vectored(cx, bufs);
-        self.activity.wrote(&written);
-        written
+        self.io().poll_write_vectored(cx, bufs)
     }
 
     fn is_write_vectored(&self) -> bool {
@@ -677,6 +659,7 @@ async fn connection(shared: Arc<Shared>, transport: Transport) {
         level: AtomicU8::new(RUN),
         changed: Notify::new(),
         upgraded: Mutex::new(None),
+        at_once: AtomicBool::new(false),
     });
     lock(&shared.registry)
         .connections
@@ -685,6 +668,7 @@ async fn connection(shared: Arc<Shared>, transport: Transport) {
         shared: shared.clone(),
         id,
         control: control.clone(),
+        socket: transport.descriptor(),
     });
     let (local, remote) = transport.addresses();
     shared.event(WN_SERVER_ACCEPTED, id, &string_list([local, remote]));
@@ -729,7 +713,6 @@ async fn connection(shared: Arc<Shared>, transport: Transport) {
         flush_awaited: AtomicBool::new(false),
         flush_waiters: Mutex::new(Vec::new()),
         driver: Mutex::new(None),
-        last_write: AtomicU64::new(NEVER),
     });
     let left = Arc::new(Left(Mutex::new(None)));
     let connection = Arc::new(Connection {
@@ -787,28 +770,28 @@ async fn connection(shared: Arc<Shared>, transport: Transport) {
     }
     let stream = lock(&left.0).take();
     if let Some(stream) = stream
-        && ended.by_itself
-        && activity.wrote_lately()
+        && !ended.closed
+        && !connection.control.at_once.load(Ordering::SeqCst)
     {
         linger(stream, &connection.control).await;
     }
     drop(life);
 }
 
-/// Closes the stream of a connection that ended by itself. A socket closed with bytes unread,
-/// or sent more before all it wrote was acknowledged, resets its connection, and the peer loses
-/// the end of what was written: an HTTP/2 peer goes on sending WINDOW_UPDATEs while it takes a
-/// response in. So the write side is shut and the socket read until the peer closes it too,
-/// says nothing for `LINGER_QUIET`, or the server closes its connections.
+/// Closes the stream of a connection the library ends by itself, in two steps: its write side
+/// (close_notify under TLS, then FIN), then the descriptor once `Linger` says so, or when the
+/// server closes its connections.
 async fn linger(mut stream: Io, control: &Control) {
-    let lingering = async {
+    let closing = async {
+        // hyper ended the write side of a connection it finished; of one that failed, not.
         let _ = stream.shutdown().await;
-        let mut unread = [0u8; 4096];
-        while let Ok(Ok(1..)) = tokio::time::timeout(LINGER_QUIET, stream.read(&mut unread)).await {
-        }
+        // What the peer still sends is dropped unread, whatever it is under.
+        let mut transport = stream.into_transport();
+        let mut linger = Linger::new(&transport);
+        std::future::poll_fn(|cx| linger.poll(&mut transport, cx)).await;
     };
     tokio::select! {
-        _ = tokio::time::timeout(LINGER_LONGEST, lingering) => {}
+        _ = closing => {}
         _ = control.above(DRAIN) => {}
     }
 }
@@ -816,8 +799,8 @@ async fn linger(mut stream: Io, control: &Control) {
 /// How a connection ended.
 struct Ended {
     failure: Option<String>,
-    /// hyper ended it, as opposed to the server's closing it or a timeout's.
-    by_itself: bool,
+    /// The server closed its connections.
+    closed: bool,
 }
 
 /// Whether a connection ended because a request was aborted or its response failed by its
@@ -855,11 +838,17 @@ where
                     Err(error) if !asked_for(&error) => Some(hyper_failure(&error).message),
                     _ => None,
                 };
-                return Ended { failure, by_itself: true };
+                return Ended {
+                    failure,
+                    closed: false,
+                };
             }
             level = connection.control.above(seen) => {
                 if level == CLOSE {
-                    return Ended { failure: None, by_itself: false };
+                    return Ended {
+                        failure: None,
+                        closed: true,
+                    };
                 }
                 seen = level;
                 closing = true;
@@ -873,7 +862,10 @@ where
                 Expired::Head => {
                     let limit = limits.read.unwrap_or_default().as_millis();
                     let failure = Some(format!("no byte of a request head for {limit} ms"));
-                    return Ended { failure, by_itself: false };
+                    return Ended {
+                        failure,
+                        closed: false,
+                    };
                 }
             },
         }
@@ -995,13 +987,17 @@ impl Request {
         } else {
             self.head.abort();
         }
-        match std::mem::replace(&mut *answer, Answer::Aborted) {
-            Answer::Unanswered(service) => {
-                let _ = service.send(Err(Aborted));
-            }
+        let aborted = match std::mem::replace(&mut *answer, Answer::Aborted) {
+            Answer::Unanswered(service) => service.send(Err(Aborted)).is_ok(),
             Answer::Streaming(pipe) => pipe.abort(),
-            Answer::Complete => *answer = Answer::Complete,
-            Answer::Aborted => {}
+            Answer::Complete => {
+                *answer = Answer::Complete;
+                false
+            }
+            Answer::Aborted => false,
+        };
+        if aborted && !self.h2 {
+            self.control.at_once.store(true, Ordering::SeqCst);
         }
         drop(answer);
         lock(&self.reading).body = None;

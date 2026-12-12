@@ -82,22 +82,26 @@ impl Pipe {
         Poll::Ready(Outcome::ok())
     }
 
-    fn end(&self, end: End) {
+    /// Ends the body unless it was ended; whether it did.
+    fn end(&self, end: End) -> bool {
         let mut state = lock(&self.0);
-        if state.end == End::Open {
+        let open = state.end == End::Open;
+        if open {
             state.end = end;
             if let Some(reader) = state.reader.take() {
                 reader.wake();
             }
         }
+        open
     }
 
     pub fn finish(&self) {
         self.end(End::Finished);
     }
 
-    pub fn abort(&self) {
-        self.end(End::Aborted);
+    /// Whether this ended the body: an abort after its end changes nothing.
+    pub fn abort(&self) -> bool {
+        self.end(End::Aborted)
     }
 
     pub fn fail(&self) {

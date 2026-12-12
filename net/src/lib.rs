@@ -4,6 +4,7 @@ mod client;
 mod connect;
 mod http;
 mod io;
+mod linger;
 mod op;
 mod pipe;
 mod server;

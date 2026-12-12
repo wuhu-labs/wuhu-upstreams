@@ -2,6 +2,8 @@
 
 mod common;
 
+use std::time::Duration;
+
 use common::*;
 
 fn set_tls(server: &TestServer, identities: &[u8]) -> Got {
@@ -103,32 +105,58 @@ fn megabytes(count: usize) -> Vec<u8> {
     (0..count << 20).map(|n| (n % 251) as u8).collect()
 }
 
-#[test]
-fn a_drained_http2_connection_closes_by_itself_once_its_last_response_was_written_whole() {
-    let (server, roots) = secure();
-    let client = ClientConfig::new(roots).client();
-    let target = secure_url(&server, "/");
-    let body = megabytes(8);
-    for streamed in [false, true] {
-        let exchange = Ask::get(&target).send(client);
-        let request = server.request();
-        if streamed {
-            request.respond_stream(200, &[], -1).ok();
-            request.write(&body).wait().ok();
-            request.finish();
-        } else {
-            request.respond(200, &[], &body).ok();
-        }
-        request.free();
-        unsafe { wn_server_drain(server.server) };
-        assert_eq!(exchange.answered().version, 20);
-        assert!(exchange.body() == body, "streamed {streamed}");
-        exchange.free();
-        let (closed, _) = server.event(CONNECTION_CLOSED);
-        assert_eq!(closed, request.connection);
-    }
+/// How fast a response is read: as fast as it comes, or at so many bytes a second.
+#[derive(Clone, Copy)]
+enum Pace {
+    Eager,
+    Throttled(f64),
+}
 
-    // Beside a stream that goes on: the connection stays until that one is done.
+/// Reads a response body to its end at `pace`; panics when it ends early.
+#[track_caller]
+fn body_at(exchange: &Exchange, pace: Pace) -> Vec<u8> {
+    let started = std::time::Instant::now();
+    let mut body = Vec::new();
+    loop {
+        let got = exchange.read().wait_for(Duration::from_secs(30)).unwrap();
+        if got.status == END {
+            return body;
+        }
+        body.extend(got.ok().bytes);
+        if let Pace::Throttled(rate) = pace {
+            let due = Duration::from_secs_f64(body.len() as f64 / rate);
+            std::thread::sleep(due.saturating_sub(started.elapsed()));
+        }
+    }
+}
+
+/// A response given whole or streamed and finished, its request freed and the server drained
+/// before a byte of it is known to be written: the peer reads all of it, and the connection
+/// then closes by itself.
+#[track_caller]
+fn drained_alone(server: &TestServer, client: Handle, body: &[u8], streamed: bool, pace: Pace) {
+    let exchange = Ask::get(&secure_url(server, "/")).send(client);
+    let request = server.request();
+    if streamed {
+        request.respond_stream(200, &[], -1).ok();
+        request.write(body).wait().ok();
+        request.finish();
+    } else {
+        request.respond(200, &[], body).ok();
+    }
+    request.free();
+    unsafe { wn_server_drain(server.server) };
+    assert_eq!(exchange.answered().version, 20);
+    assert!(body_at(&exchange, pace) == body, "streamed {streamed}");
+    exchange.free();
+    let (closed, _) = server.event(CONNECTION_CLOSED);
+    assert_eq!(closed, request.connection);
+}
+
+/// The same beside a stream that goes on: the connection stays until that one is done.
+#[track_caller]
+fn drained_beside(server: &TestServer, client: Handle, body: &[u8], pace: Pace) {
+    let target = secure_url(server, "/");
     let streaming = Ask::get(&target).send(client);
     let kept = server.request();
     kept.respond_stream(200, &[], -1).ok();
@@ -138,11 +166,11 @@ fn a_drained_http2_connection_closes_by_itself_once_its_last_response_was_writte
     let exchange = Ask::get(&target).send(client);
     let request = server.request();
     assert_eq!(request.connection, kept.connection);
-    request.respond(200, &[], &body).ok();
+    request.respond(200, &[], body).ok();
     request.free();
     unsafe { wn_server_drain(server.server) };
     assert_eq!(exchange.answered().status, 200);
-    assert!(exchange.body() == body);
+    assert!(body_at(&exchange, pace) == body);
     exchange.free();
     kept.write(b"two").wait().ok();
     assert_eq!(streaming.read().wait().ok().bytes, b"two");
@@ -154,10 +182,36 @@ fn a_drained_http2_connection_closes_by_itself_once_its_last_response_was_writte
     streaming.free();
     let (closed, _) = server.event(CONNECTION_CLOSED);
     assert_eq!(closed, kept.connection);
+}
+
+#[track_caller]
+fn no_connection_failed(server: &TestServer) {
+    let events = server.events();
+    assert!(
+        events.iter().all(|event| event.0 != CONNECTION_ERROR),
+        "{events:?}"
+    );
+}
+
+#[test]
+fn a_drained_http2_connection_closes_by_itself_once_its_last_response_was_written_whole() {
+    let (server, roots) = secure();
+    let client = ClientConfig::new(roots).client();
+    let body = megabytes(8);
+    // The peer's WINDOW_UPDATEs are on their way while the last of the response is written:
+    // a close that reset the connection under them would show in some of these rounds.
+    for round in 0..200 {
+        drained_alone(&server, client, &body, round % 2 == 1, Pace::Eager);
+    }
+    for _ in 0..200 {
+        drained_beside(&server, client, &body, Pace::Eager);
+    }
+    no_connection_failed(&server);
+    assert_eq!(server.connections(), 0);
 
     // The peer stops reading: the connection stays until it is closed.
     let large = megabytes(32);
-    let exchange = Ask::get(&target).send(client);
+    let exchange = Ask::get(&secure_url(&server, "/")).send(client);
     let request = server.request();
     request.respond(200, &[], &large).ok();
     request.free();
@@ -165,9 +219,7 @@ fn a_drained_http2_connection_closes_by_itself_once_its_last_response_was_writte
     exchange.read().wait().ok();
     unsafe { wn_server_drain(server.server) };
     assert!(
-        !eventually(std::time::Duration::from_millis(300), || {
-            server.connections() == 0
-        }),
+        !eventually(Duration::from_millis(300), || server.connections() == 0),
         "the response is not written whole: the connection stays"
     );
     assert_eq!(server.events_of(request.connection), [ACCEPTED]);
@@ -190,16 +242,41 @@ fn a_drained_http2_connection_closes_by_itself_once_its_last_response_was_writte
     }
     assert!(read < large.len(), "the response was cut");
     exchange.free();
-    let events = server.events();
-    assert!(
-        events.iter().all(|event| event.0 != CONNECTION_ERROR),
-        "{events:?}"
-    );
+    no_connection_failed(&server);
     unsafe {
         wn_client_free(client);
         wn_trust_free(roots);
     }
     server.free();
+}
+
+#[test]
+fn a_drained_http2_connection_waits_for_a_peer_that_reads_slowly() {
+    // 8 MiB at 1 MiB a second, alone on its connection and beside a second stream.
+    let pace = Pace::Throttled((1 << 20) as f64);
+    let rounds = [false, true].map(|beside| {
+        std::thread::spawn(move || {
+            let (server, roots) = secure();
+            let client = ClientConfig::new(roots).client();
+            let body = megabytes(8);
+            let started = std::time::Instant::now();
+            if beside {
+                drained_beside(&server, client, &body, pace);
+            } else {
+                drained_alone(&server, client, &body, false, pace);
+            }
+            assert!(started.elapsed() >= Duration::from_secs(7), "read slowly");
+            no_connection_failed(&server);
+            unsafe {
+                wn_client_free(client);
+                wn_trust_free(roots);
+            }
+            server.free();
+        })
+    });
+    for round in rounds {
+        round.join().unwrap();
+    }
 }
 
 #[test]

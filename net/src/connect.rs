@@ -38,6 +38,17 @@ impl Io {
         }
     }
 
+    /// The socket under it; what TLS still had to say or to hear is given up.
+    pub fn into_transport(self) -> Transport {
+        match self {
+            Io::Plain(transport) => transport,
+            Io::Tls(stream) => match *stream {
+                TlsStream::Client(stream) => stream.into_inner().0,
+                TlsStream::Server(stream) => stream.into_inner().0,
+            },
+        }
+    }
+
     pub fn is_tls(&self) -> bool {
         matches!(self, Io::Tls(_))
     }

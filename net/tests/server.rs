@@ -11,7 +11,7 @@ use std::{
         Mutex,
         atomic::{AtomicUsize, Ordering},
     },
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use common::*;
@@ -634,6 +634,92 @@ fn a_drained_connection_whose_peer_stopped_reading_stays_open_until_it_is_closed
     let mut rest = Vec::new();
     let _ = wire.stream.read_to_end(&mut rest);
     assert!(rest.len() < body.len() - some.len(), "the response was cut");
+    no_connection_failed(&server);
+    server.free();
+}
+
+/// A connection whose response says `connection: close`, read whole by a peer that then holds
+/// its socket open and says nothing; the moment the peer saw the server end its side.
+fn closed_by_the_library(server: &TestServer) -> (Wire, Arrived, Instant) {
+    let mut wire = Wire::connect(server.port);
+    wire.send("GET / HTTP/1.1\r\nHost: x\r\n\r\n");
+    let request = server.request();
+    request.respond(200, &["connection", "close"], b"bye").ok();
+    request.free();
+    assert_eq!(wire.response().unwrap().body, b"bye");
+    assert!(wire.ended(), "the write side is ended at once");
+    (wire, request, Instant::now())
+}
+
+#[test]
+fn a_connection_the_library_closes_waits_a_second_for_a_peer_that_neither_closes_nor_sends() {
+    let server = serve(ServerConfig::local());
+    // The peer acknowledged everything, as a peer that read it has.
+    let (wire, request, ended) = closed_by_the_library(&server);
+    assert_eq!(server.connections(), 1, "the descriptor is held");
+    let (closed, _) = server.event(CONNECTION_CLOSED);
+    let held = ended.elapsed();
+    assert_eq!(closed, request.connection);
+    assert!(
+        held >= Duration::from_millis(900) && held < Duration::from_millis(1900),
+        "one second: {held:?}"
+    );
+    drop(wire);
+
+    // What the peer still sends is dropped, and the second begins again with it.
+    let (mut wire, _, ended) = closed_by_the_library(&server);
+    std::thread::sleep(Duration::from_millis(500));
+    wire.send("GET /late HTTP/1.1\r\nHost: x\r\n\r\n");
+    server.event(CONNECTION_CLOSED);
+    let held = ended.elapsed();
+    assert!(
+        held >= Duration::from_millis(1400) && held < Duration::from_millis(2400),
+        "{held:?}"
+    );
+    assert!(
+        server.no_request(),
+        "what it sent was not read as a request"
+    );
+    drop(wire);
+
+    // The peer's end closes it at once, and so does the server closing its connections.
+    let (wire, _, ended) = closed_by_the_library(&server);
+    drop(wire);
+    server.event(CONNECTION_CLOSED);
+    assert!(ended.elapsed() < Duration::from_millis(800));
+    let (wire, _, ended) = closed_by_the_library(&server);
+    unsafe { wn_server_close_connections(server.server) };
+    server.event(CONNECTION_CLOSED);
+    assert!(ended.elapsed() < Duration::from_millis(800));
+    drop(wire);
+
+    // A failed body is the library's close and waits likewise; an abort closes at once.
+    for fail in [true, false] {
+        let mut wire = Wire::connect(server.port);
+        wire.send("GET / HTTP/1.1\r\nHost: x\r\n\r\n");
+        let request = server.request();
+        request.respond_stream(200, &[], -1).ok();
+        request.write(b"hello").wait().ok();
+        match fail {
+            true => request.fail(),
+            false => request.abort(),
+        }
+        request.free();
+        // An abort may come before anything was written; a failure comes behind the chunk.
+        let read = wire.rest();
+        assert!(!fail || read.ends_with(b"5\r\nhello\r\n"));
+        let ended = Instant::now();
+        server.event(CONNECTION_CLOSED);
+        let held = ended.elapsed();
+        match fail {
+            true => assert!(
+                held >= Duration::from_millis(900) && held < Duration::from_millis(1900),
+                "{held:?}"
+            ),
+            false => assert!(held < Duration::from_millis(800), "{held:?}"),
+        }
+        drop(wire);
+    }
     no_connection_failed(&server);
     server.free();
 }

@@ -593,7 +593,7 @@ unsafe extern "C" fn note(context: *mut c_void, result: *const wn_result) {
 fn rig(role: Role, config: Config) -> Rig {
     let shared = Shared::new(role, config, None);
     let held = Arc::new(Held::default());
-    shared.with(|session| session.open(Box::new(HeldWire(held.clone())), Bytes::new()));
+    shared.with(|session| session.open(Box::new(HeldWire(held.clone())), None, Bytes::new()));
     tokio::spawn(shared.clone().driver());
     let (noting, notes) = mpsc::unbounded_channel();
     Rig {
@@ -887,6 +887,7 @@ async fn after_a_message_too_large_the_peers_close_frame_is_waited_for() {
         assert!(!rig.dropped());
         assert_eq!(rig.frames(), []);
         rig.frame(FIN | CLOSE, &close_payload(1009, b""));
+        rig.end();
         assert_eq!(rig.noted().await, []);
         assert!(rig.dropped() && rig.shut(), "shut, then closed");
         assert_eq!(error(rig.received()), Some((WN_E_MESSAGE_TOO_LARGE, 0)));
@@ -972,6 +973,7 @@ async fn the_peers_close_frame_is_answered_with_its_code_and_the_transport_close
         rig.take(usize::MAX);
         rig.want();
         rig.frame(FIN | CLOSE, &close_payload(1001, b"going away"));
+        rig.end();
         settled().await;
         assert_eq!(end(rig.received()), Some((1001, b"going away".to_vec())));
         assert_eq!(rig.frames(), [(FIN | CLOSE, close_payload(1001, b""))]);
@@ -1009,6 +1011,7 @@ async fn the_peers_close_frame_is_answered_with_its_code_and_the_transport_close
         assert!(ok(rig.send(1, b"first", false)));
         rig.want();
         rig.frame(FIN | CLOSE, &close_payload(4000, b""));
+        rig.end();
         settled().await;
         assert!(rig.close(2, Some(1001)).is_none());
         assert!(!rig.dropped());
@@ -1056,6 +1059,7 @@ async fn a_close_waits_for_the_peers_frame_and_hands_what_arrives_to_a_receive()
         assert_eq!(rig.frames(), [], "no pong after a close frame");
         assert!(!rig.dropped());
         rig.frame(FIN | CLOSE, &close_payload(1000, b"done"));
+        rig.end();
         assert_eq!(rig.noted().await, [(2, WN_OK, 0), (3, WN_OK, 0)]);
         assert!(rig.dropped() && rig.shut());
         assert_eq!(rig.frames(), [], "no second close frame");
@@ -1116,6 +1120,7 @@ async fn a_cancel_ends_the_waits_and_nothing_else() {
     );
     assert!(!rig.dropped(), "the close goes on");
     rig.frame(FIN | CLOSE, &close_payload(1000, b""));
+    rig.end();
     settled().await;
     assert!(rig.dropped() && rig.shut());
 }
@@ -1134,6 +1139,7 @@ async fn a_breach_is_answered_with_a_close_frame_and_the_transport_closed() {
             rig.want();
             rig.frame(first, payload);
             rig.frame(FIN | TEXT, b"not looked at");
+            rig.end();
             assert_eq!(rig.noted().await, [(1, WN_OK, 0)]);
             assert_eq!(error(rig.received()), Some((WN_E_PROTOCOL, 0)));
             assert_eq!(
@@ -1147,6 +1153,83 @@ async fn a_breach_is_answered_with_a_close_frame_and_the_transport_closed() {
             assert_eq!(error(rig.received()), Some((WN_E_PROTOCOL, 0)));
             assert_eq!(error(rig.send(2, b"late", false)), Some((WN_E_STATE, 0)));
         }
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_close_that_ran_its_course_keeps_the_transport_until_the_peer_ends_it_or_is_quiet() {
+    for role in ROLES {
+        // The peer answers the close and then neither ends the stream nor says anything.
+        let mut rig = rig(role, roomy());
+        rig.take(usize::MAX);
+        assert!(rig.close(1, Some(1000)).is_none());
+        settled().await;
+        let started = Instant::now();
+        rig.frame(FIN | CLOSE, &close_payload(1000, b""));
+        assert_eq!(rig.noted().await, [], "the transport is not closed yet");
+        assert!(rig.shut() && !rig.dropped(), "its write side is");
+        // What it still sends is dropped unparsed, and begins the second again.
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        rig.arrive(&[0xff; 9]);
+        tokio::time::sleep(Duration::from_millis(900)).await;
+        assert!(!rig.dropped());
+        let closed = rig.notes.recv().await.unwrap();
+        assert_eq!((closed.0, closed.1), (1, WN_OK));
+        assert!(rig.dropped());
+        // A second after its last bytes, give or take the clock's millisecond.
+        assert!((1400..=1401).contains(&started.elapsed().as_millis()));
+        assert_eq!(rig.frames(), [(FIN | CLOSE, close_payload(1000, b""))]);
+
+        // The peer's end closes it at once.
+        let mut rig = self::rig(role, roomy());
+        rig.take(usize::MAX);
+        assert!(rig.close(1, Some(1000)).is_none());
+        rig.frame(FIN | CLOSE, &close_payload(1000, b""));
+        assert_eq!(rig.noted().await, []);
+        let started = Instant::now();
+        rig.end();
+        assert_eq!(rig.noted().await, [(1, WN_OK, 0)]);
+        assert!(rig.dropped() && started.elapsed() < Duration::from_millis(5));
+
+        // So does an abort.
+        let mut rig = self::rig(role, roomy());
+        rig.take(usize::MAX);
+        assert!(rig.close(1, Some(1000)).is_none());
+        rig.frame(FIN | CLOSE, &close_payload(1000, b""));
+        assert_eq!(rig.noted().await, []);
+        rig.shared.with(|session| session.shut(Shut::Aborted));
+        assert_eq!(rig.noted().await, [(1, WN_ERROR, WN_E_STATE)]);
+        assert!(rig.dropped());
+
+        // The close's own time bounds the whole of it.
+        let hasty = Config {
+            close_timeout: Some(Duration::from_millis(300)),
+            ..roomy()
+        };
+        let mut rig = self::rig(role, hasty);
+        rig.take(usize::MAX);
+        let started = Instant::now();
+        assert!(rig.close(1, Some(1000)).is_none());
+        rig.frame(FIN | CLOSE, &close_payload(1000, b""));
+        let closed = rig.notes.recv().await.unwrap();
+        assert_eq!((closed.0, closed.1), (1, WN_OK));
+        assert_eq!(started.elapsed(), Duration::from_millis(300));
+        assert!(rig.dropped());
+
+        // After a breach the peer is read no further, but heard out for the same second, so
+        // that the close frame which says why is not lost to a reset.
+        let rig = self::rig(role, roomy());
+        rig.take(usize::MAX);
+        rig.want();
+        let started = Instant::now();
+        rig.frame(FIN | 0x40 | TEXT, b"x");
+        rig.frame(FIN | TEXT, b"not looked at");
+        settled().await;
+        assert_eq!(error(rig.received()), Some((WN_E_PROTOCOL, 0)));
+        assert!(rig.shut() && !rig.dropped());
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert!(rig.dropped());
+        assert!(started.elapsed() < Duration::from_millis(1005));
     }
 }
 

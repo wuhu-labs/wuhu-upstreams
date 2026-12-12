@@ -208,7 +208,14 @@ impl Pair {
         }
     }
 
-    fn done(self) {
+    /// The peer closes its socket, as one does that has seen the close through: ours is then
+    /// closed without the second it would wait for a silent peer.
+    fn peer_leaves(&mut self) {
+        let _ = self.peer.get_mut().shutdown(std::net::Shutdown::Both);
+    }
+
+    fn done(mut self) {
+        self.peer_leaves();
         self.ours.free();
         if let Some(server) = self.server {
             server.event(CONNECTION_CLOSED);
@@ -247,6 +254,7 @@ fn refused_after(what: &str, code: u16, before: impl Fn(&mut Pair), breach: impl
         );
         assert_eq!(pair.peer_hears_close().0, code, "{}", pair.label(what));
         pair.peer_sees_the_end();
+        pair.peer_leaves();
         pair.ours.receive().wait().error(E_PROTOCOL);
         pair.ours.send(TEXT, b"x").wait().error(E_STATE);
         pair.ours.close(1000, "").wait().ok();
@@ -599,6 +607,7 @@ fn a_close_frame_has_no_payload_or_a_code_for_the_wire_and_a_utf8_reason() {
                 pair.label("our answer")
             );
             pair.peer_sees_the_end();
+            pair.peer_leaves();
             pair.ours.close(1000, "").wait().ok();
             pair.done();
         }
@@ -616,6 +625,7 @@ fn the_close_handshake_runs_from_either_end() {
             Err(tungstenite::Error::ConnectionClosed) => {}
             other => panic!("{}", pair.label(&format!("not a clean end: {other:?}"))),
         }
+        pair.peer_leaves();
         closing.wait().ok();
         let ended = pair.ours.receive().wait().status(END);
         assert_eq!((ended.code, ended.text().as_str()), (1001, "going"));
@@ -637,6 +647,7 @@ fn the_close_handshake_runs_from_either_end() {
             Err(tungstenite::Error::ConnectionClosed) => {}
             other => panic!("{}", pair.label(&format!("not a clean end: {other:?}"))),
         }
+        pair.peer_leaves();
         pair.ours.close(1000, "").wait().ok();
         pair.done();
     }
@@ -678,6 +689,7 @@ fn a_frame_or_message_too_large_is_answered_with_1009() {
                 Err(tungstenite::Error::ConnectionClosed) => {}
                 other => panic!("{}", pair.label(&format!("not a clean end: {other:?}"))),
             }
+            pair.peer_leaves();
             pair.ours.close(1000, "").wait().ok();
             pair.done();
         }

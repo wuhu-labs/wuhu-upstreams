@@ -13,6 +13,16 @@
  * what the handle stands for at once (its pending operations and later ones with WN_ERROR,
  * WN_E_STATE) and, unlike free, may race any other call on the handle.
  *
+ * A connection the library closes by itself is closed in two steps: it ends its write side
+ * (close_notify under TLS, then FIN), then reads and discards what the peer still sends until
+ * the peer's end, until the peer has sent nothing for one second after acknowledging all that
+ * was written, or for thirty seconds in all, and only then closes the descriptor;
+ * WN_SERVER_CONNECTION_CLOSED follows that. So what it wrote whole is the peer's whole.
+ * wn_*_abort, wn_server_close_connections and the frees close at once. What is unacknowledged
+ * is asked of the system (SIOCOUTQ on Linux, where a Unix socket answers what its peer has not
+ * read; SO_NWRITE on Apple platforms); a transport for which the system has no answer counts
+ * as acknowledged, so the idle second alone applies to it.
+ *
  * Asynchronous operations take a result to fill, a context and a callback:
  *
  *     wn_status wn_x(handle, ..., wn_result *out, void *context, wn_callback callback);
@@ -443,7 +453,12 @@ wn_status wn_server_stop_accepting(wn_server *server, wn_result *out, void *cont
  * close after the response in progress, idle ones now. A response is finished only when it
  * was written whole, whether or not its wn_request was already freed; then
  * WN_SERVER_CONNECTION_CLOSED follows. Upgraded connections and responses still streaming
- * are left alone. */
+ * are left alone. A connection the library closes by itself is closed in two steps: it ends
+ * its write side (close_notify under TLS, then FIN), then reads and discards what the peer
+ * still sends until the peer's end, until the peer has sent nothing for one second after
+ * acknowledging all that was written, or for thirty seconds in all, and only then closes the
+ * descriptor; WN_SERVER_CONNECTION_CLOSED follows that. So what it wrote whole is the peer's
+ * whole. wn_*_abort, wn_server_close_connections and the frees close at once. */
 void wn_server_drain(wn_server *server);
 /* Closes every connection now, upgraded ones included; TLS connections send close_notify without
  * waiting for the peer's. */

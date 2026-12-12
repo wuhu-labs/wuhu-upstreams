@@ -4,7 +4,7 @@ use std::{
     ffi::c_int,
     io,
     net::{IpAddr, SocketAddr, ToSocketAddrs},
-    os::fd::FromRawFd,
+    os::fd::{AsFd, AsRawFd, FromRawFd, RawFd},
     path::Path,
     pin::Pin,
     task::{Context, Poll},
@@ -17,6 +17,7 @@ use tokio::{
 };
 
 use crate::{
+    linger::{Lingered, unacknowledged},
     op::WN_E_RESOLVE,
     text::{Failure, utf8},
 };
@@ -52,6 +53,24 @@ impl Transport {
                     .unwrap_or_default(),
             ),
         }
+    }
+}
+
+impl Transport {
+    pub fn descriptor(&self) -> RawFd {
+        match self {
+            Transport::Tcp(stream) => stream.as_raw_fd(),
+            Transport::Unix(stream) => stream.as_raw_fd(),
+        }
+    }
+}
+
+impl Lingered for Transport {
+    fn unacknowledged(&self) -> Option<usize> {
+        unacknowledged(match self {
+            Transport::Tcp(stream) => stream.as_fd(),
+            Transport::Unix(stream) => stream.as_fd(),
+        })
     }
 }
 

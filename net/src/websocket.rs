@@ -11,6 +11,7 @@ use std::{
     future::{Future, poll_fn},
     hash::{BuildHasher, RandomState},
     io::{self, Cursor},
+    os::fd::{BorrowedFd, RawFd},
     path::PathBuf,
     pin::Pin,
     sync::{Arc, Mutex, Weak},
@@ -42,6 +43,7 @@ use tungstenite::{
 use crate::{
     connect::{Dial, Target, dial, timeout},
     http::{head_list, header_map, hyper_failure},
+    linger::{Linger, Lingered, unacknowledged},
     op::{
         Handle, Head, Outcome, Reply, WN_E_CLOSED, WN_E_CONNECT_TIMEOUT, WN_E_MESSAGE_TOO_LARGE,
         WN_E_PROTOCOL, WN_E_UPGRADE_REFUSED, WN_END, WN_IN, WN_OUT, WN_PENDING, answer, borrow,
@@ -450,7 +452,35 @@ enum Link {
     Open(Box<dyn Wire>),
     /// Both close frames crossed and everything is written: the write side is being shut.
     Shutting(Box<dyn Wire>),
+    /// The write side is shut: what the peer still sends is dropped until the stream may be
+    /// closed without costing the peer the close frame it was sent.
+    Lingering(Box<dyn Wire>, Linger),
     Closed,
+}
+
+/// A session's stream while its close lingers.
+struct Closing<'a> {
+    wire: &'a mut dyn Wire,
+    socket: Option<RawFd>,
+}
+
+impl AsyncRead for Closing<'_> {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buffer: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        Pin::new(&mut *self.wire).poll_read(cx, buffer)
+    }
+}
+
+impl Lingered for Closing<'_> {
+    fn unacknowledged(&self) -> Option<usize> {
+        // SAFETY: `socket` is the descriptor of the socket under `wire` (`Session::socket`),
+        // which the session holds for as long as this borrow of it lasts: it is open.
+        self.socket
+            .and_then(|socket| unacknowledged(unsafe { BorrowedFd::borrow_raw(socket) }))
+    }
 }
 
 enum Opened {
@@ -510,6 +540,9 @@ struct Session {
     role: Role,
     config: Config,
     link: Link,
+    /// The descriptor of the socket under the link's stream, open for as long as the link
+    /// holds that stream; `None` when the stream is not over a socket.
+    socket: Option<RawFd>,
     opened: Opened,
     /// The handshake's task, while it runs.
     opening: Option<AbortHandle>,
@@ -576,6 +609,7 @@ impl Session {
             role,
             config,
             link: Link::Opening,
+            socket: None,
             opened: Opened::Waiting,
             opening: None,
             opener: None,
@@ -607,10 +641,13 @@ impl Session {
         }
     }
 
-    fn open(&mut self, wire: Box<dyn Wire>, headers: Bytes) {
+    /// `socket` is the descriptor of the socket under `wire`, which stays open until `wire`
+    /// is dropped.
+    fn open(&mut self, wire: Box<dyn Wire>, socket: Option<RawFd>, headers: Bytes) {
         self.opening = None;
         if matches!(self.link, Link::Opening) {
             self.link = Link::Open(wire);
+            self.socket = socket;
             self.opened = Opened::Open(headers);
             wake(&mut self.opener);
             wake(&mut self.driver);
@@ -623,6 +660,7 @@ impl Session {
             return;
         }
         self.link = Link::Closed;
+        self.socket = None;
         if let Some(opening) = self.opening.take() {
             opening.abort();
         }
@@ -887,6 +925,27 @@ impl Session {
                     if Pin::new(&mut **wire).poll_shutdown(cx).is_pending() {
                         return Poll::Pending;
                     }
+                    let socket = self.socket;
+                    if let Link::Shutting(mut wire) =
+                        std::mem::replace(&mut self.link, Link::Closed)
+                    {
+                        let closing = Closing {
+                            wire: &mut *wire,
+                            socket,
+                        };
+                        let linger = Linger::new(&closing);
+                        self.link = Link::Lingering(wire, linger);
+                    }
+                    continue;
+                }
+                Link::Lingering(wire, linger) => {
+                    let mut closing = Closing {
+                        wire: &mut **wire,
+                        socket: self.socket,
+                    };
+                    if linger.poll(&mut closing, cx).is_pending() {
+                        return Poll::Pending;
+                    }
                     self.shut(Shut::Done);
                     continue;
                 }
@@ -1140,8 +1199,9 @@ async fn handshake(
     request: Request<Body>,
     key: String,
     refusal_limit: usize,
-) -> Result<(Box<dyn Wire>, Bytes), Outcome> {
+) -> Result<(Box<dyn Wire>, RawFd, Bytes), Outcome> {
     let io = dial(dialling).await?;
+    let socket = io.transport().descriptor();
     let failed = |error: hyper::Error| Outcome::from(hyper_failure(&error));
     let (mut sender, connection) = hyper::client::conn::http1::handshake(TokioIo::new(io))
         .await
@@ -1169,7 +1229,7 @@ async fn handshake(
     }
     let headers = head_list(&[], None, headers);
     let upgraded = hyper::upgrade::on(response).await.map_err(failed)?;
-    Ok((Box::new(TokioIo::new(upgraded)), headers))
+    Ok((Box::new(TokioIo::new(upgraded)), socket, headers))
 }
 
 /// # Safety
@@ -1259,7 +1319,7 @@ unsafe fn connect(request: *const wn_websocket_request) -> Result<Arc<WebSocket>
                 None => shaking.await,
             };
             shared.with(|session| match shaken {
-                Ok((wire, headers)) => session.open(wire, headers),
+                Ok((wire, socket, headers)) => session.open(wire, Some(socket), headers),
                 Err(outcome) => {
                     session.opening = None;
                     session.shut(Shut::Unopened(outcome))
@@ -1331,6 +1391,7 @@ unsafe fn upgrade(
             }
         }));
     }
+    let socket = life.as_ref().map(|life| life.socket);
     let opening = tokio::spawn({
         let shared = shared.clone();
         async move {
@@ -1338,6 +1399,7 @@ unsafe fn upgrade(
             shared.with(|session| match upgraded {
                 Ok(upgraded) => session.open(
                     Box::new(TokioIo::new(upgraded)),
+                    socket,
                     head_list(&[], None, &Default::default()),
                 ),
                 Err(error) => {

@@ -1016,6 +1016,12 @@ impl<S: std::io::Read + std::io::Write> Wire<S> {
     pub fn ended(&mut self) -> bool {
         self.buffered.is_empty() && !self.fill()
     }
+
+    /// Everything up to the connection's end.
+    pub fn rest(&mut self) -> Vec<u8> {
+        while self.fill() {}
+        std::mem::take(&mut self.buffered)
+    }
 }
 
 // ---- Streams ------------------------------------------------------------------------------
