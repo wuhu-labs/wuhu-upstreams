@@ -101,6 +101,8 @@ pub fn hyper_failure(error: &hyper::Error) -> Failure {
         || error.is_closed()
         || error.is_body_write_aborted()
         || error.is_shutdown()
+        // An HTTP/2 connection that acknowledged no keep-alive ping.
+        || error.is_timeout()
     {
         WN_E_CLOSED
     } else {

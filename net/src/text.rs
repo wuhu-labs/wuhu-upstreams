@@ -139,3 +139,11 @@ pub fn string_list<S: AsRef<[u8]>>(strings: impl IntoIterator<Item = S>) -> Byte
     }
     list.finish()
 }
+
+impl std::fmt::Display for Failure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for Failure {}

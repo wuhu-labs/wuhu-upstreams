@@ -1177,3 +1177,282 @@ pub fn trust(kind: u32, pem: &str) -> Handle {
         .ok()
         .handle
 }
+
+/// A server's `tls` list for one identity, kept for the life of the process.
+pub fn identities(parts: &[&str]) -> &'static [u8] {
+    Box::leak(list(parts).into_boxed_slice())
+}
+
+// ---- The HTTP client ----------------------------------------------------------------------
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct ClientConfig {
+    pub trust: Handle,
+    pub connect_timeout_ms: u32,
+    pub pool_idle_timeout_ms: u32,
+    pub pool_max_idle_per_origin: u32,
+    pub http2_keepalive_interval_ms: u32,
+    pub http2_keepalive_timeout_ms: u32,
+    pub http1_only: bool,
+    pub pinned: *const u8,
+    pub pinned_len: usize,
+}
+
+impl ClientConfig {
+    /// A client that keeps its connections, trusting `trust` (NULL: the system).
+    pub fn new(trust: Handle) -> Self {
+        ClientConfig {
+            trust,
+            connect_timeout_ms: 0,
+            pool_idle_timeout_ms: 60_000,
+            pool_max_idle_per_origin: 8,
+            http2_keepalive_interval_ms: 0,
+            http2_keepalive_timeout_ms: 0,
+            http1_only: false,
+            pinned: ptr::null(),
+            pinned_len: 0,
+        }
+    }
+
+    pub fn pinned(mut self, pairs: &[&str]) -> Self {
+        let pinned = Box::leak(list(pairs).into_boxed_slice());
+        self.pinned = pinned.as_ptr();
+        self.pinned_len = pinned.len();
+        self
+    }
+
+    #[track_caller]
+    pub fn client(&self) -> Handle {
+        now(|out| unsafe { wn_client_new(self, out) }).ok().handle
+    }
+}
+
+pub const BODY_NONE: u32 = 0;
+pub const BODY_BYTES: u32 = 1;
+pub const BODY_STREAM: u32 = 2;
+
+#[repr(C)]
+pub struct RequestOptions {
+    pub head: *const u8,
+    pub head_len: usize,
+    pub unix_path: *const u8,
+    pub unix_path_len: usize,
+    pub head_timeout_ms: u32,
+    pub read_timeout_ms: u32,
+    pub body_kind: u32,
+    pub body: *const u8,
+    pub body_len: usize,
+    pub body_length: i64,
+}
+
+unsafe extern "C" {
+    pub fn wn_client_new(config: *const ClientConfig, out: *mut WnResult) -> u32;
+    pub fn wn_client_free(client: Handle);
+    pub fn wn_client_send(
+        client: Handle,
+        request: *const RequestOptions,
+        out: *mut WnResult,
+    ) -> u32;
+    pub fn wn_exchange_write(
+        e: Handle,
+        bytes: *const u8,
+        len: usize,
+        out: *mut WnResult,
+        cx: *mut c_void,
+        cb: Option<Callback>,
+    ) -> u32;
+    pub fn wn_exchange_finish(exchange: Handle);
+    pub fn wn_exchange_head(
+        e: Handle,
+        out: *mut WnResult,
+        cx: *mut c_void,
+        cb: Option<Callback>,
+    ) -> u32;
+    pub fn wn_exchange_read(
+        e: Handle,
+        out: *mut WnResult,
+        cx: *mut c_void,
+        cb: Option<Callback>,
+    ) -> u32;
+    pub fn wn_exchange_abort(exchange: Handle);
+    pub fn wn_exchange_free(exchange: Handle);
+}
+
+/// A request to send.
+#[derive(Clone, Default)]
+pub struct Ask {
+    pub head: Vec<u8>,
+    pub unix_path: Vec<u8>,
+    pub head_timeout_ms: u32,
+    pub read_timeout_ms: u32,
+    pub body: Option<Vec<u8>>,
+    /// The declared length of a streamed body.
+    pub stream: Option<i64>,
+}
+
+impl Ask {
+    pub fn new(method: &str, url: &str, headers: &[&str]) -> Self {
+        let mut head = vec![method, url];
+        head.extend(headers);
+        Ask {
+            head: list(&head),
+            ..Ask::default()
+        }
+    }
+
+    pub fn get(url: &str) -> Self {
+        Ask::new("GET", url, &[])
+    }
+
+    pub fn body(mut self, body: &[u8]) -> Self {
+        self.body = Some(body.to_vec());
+        self
+    }
+
+    pub fn stream(mut self, length: i64) -> Self {
+        self.stream = Some(length);
+        self
+    }
+
+    pub fn unix(mut self, path: &[u8]) -> Self {
+        self.unix_path = path.to_vec();
+        self
+    }
+
+    pub fn timeouts(mut self, head_ms: u32, read_ms: u32) -> Self {
+        self.head_timeout_ms = head_ms;
+        self.read_timeout_ms = read_ms;
+        self
+    }
+
+    /// What `wn_client_send` answers.
+    pub fn try_send(&self, client: Handle) -> Got {
+        let body = self.body.as_deref().unwrap_or_default();
+        let options = RequestOptions {
+            head: self.head.as_ptr(),
+            head_len: self.head.len(),
+            unix_path: self.unix_path.as_ptr(),
+            unix_path_len: self.unix_path.len(),
+            head_timeout_ms: self.head_timeout_ms,
+            read_timeout_ms: self.read_timeout_ms,
+            body_kind: match (&self.body, self.stream) {
+                (_, Some(_)) => BODY_STREAM,
+                (Some(_), None) => BODY_BYTES,
+                (None, None) => BODY_NONE,
+            },
+            body: body.as_ptr(),
+            body_len: body.len(),
+            body_length: self.stream.unwrap_or(0),
+        };
+        now(|out| unsafe { wn_client_send(client, &options, out) })
+    }
+
+    #[track_caller]
+    pub fn send(&self, client: Handle) -> Exchange {
+        Exchange(self.try_send(client).ok().handle)
+    }
+}
+
+/// A response head: the status, the version, the reason phrase and the header list.
+#[derive(Debug)]
+pub struct Answered {
+    pub status: u32,
+    pub version: u64,
+    pub reason: String,
+    pub headers: Vec<String>,
+}
+
+impl Answered {
+    pub fn header(&self, name: &str) -> Option<&str> {
+        self.headers
+            .chunks(2)
+            .find(|pair| pair[0].eq_ignore_ascii_case(name))
+            .map(|pair| pair[1].as_str())
+    }
+}
+
+#[derive(Clone, Copy)]
+pub struct Exchange(pub Handle);
+
+impl Exchange {
+    pub fn head(&self) -> Op {
+        start(|out, cx, cb| unsafe { wn_exchange_head(self.0, out, cx, cb) })
+    }
+
+    /// The response head, which must arrive.
+    #[track_caller]
+    pub fn answered(&self) -> Answered {
+        let head = self.head().wait().ok();
+        let mut strings = head.strings();
+        Answered {
+            status: head.code,
+            version: head.value,
+            reason: strings.remove(0),
+            headers: strings,
+        }
+    }
+
+    pub fn read(&self) -> Op {
+        start(|out, cx, cb| unsafe { wn_exchange_read(self.0, out, cx, cb) })
+    }
+
+    /// The rest of the response body.
+    #[track_caller]
+    pub fn body(&self) -> Vec<u8> {
+        let mut body = Vec::new();
+        loop {
+            let chunk = self.read().wait();
+            match chunk.status {
+                OK => {
+                    assert!(!chunk.bytes.is_empty(), "WN_OK carries bytes");
+                    body.extend(chunk.bytes)
+                }
+                END => return body,
+                _ => panic!("{}", chunk.describe()),
+            }
+        }
+    }
+
+    pub fn write(&self, bytes: &[u8]) -> Op {
+        start(|out, cx, cb| unsafe {
+            wn_exchange_write(self.0, bytes.as_ptr(), bytes.len(), out, cx, cb)
+        })
+    }
+
+    pub fn finish(&self) {
+        unsafe { wn_exchange_finish(self.0) }
+    }
+
+    pub fn abort(&self) {
+        unsafe { wn_exchange_abort(self.0) }
+    }
+
+    pub fn free(&self) {
+        unsafe { wn_exchange_free(self.0) }
+    }
+}
+
+/// A TLS server whose certificate is for "localhost", and a trust of exactly that certificate.
+pub fn secure() -> (TestServer, Handle) {
+    let (chain, key) = identity(&["localhost"]);
+    let server = serve(ServerConfig::local().tls(identities(&[&chain, &key])));
+    (server, trust(TRUST_ROOTS, &chain))
+}
+
+pub fn secure_url(server: &TestServer, target: &str) -> String {
+    format!("https://localhost:{}{target}", server.port)
+}
+
+/// One exchange without bodies, answered 204; the server's connection it came on.
+#[track_caller]
+pub fn round_trip(client: Handle, server: &TestServer, url: &str) -> u64 {
+    let exchange = Ask::get(url).send(client);
+    let request = server.request();
+    request.respond(204, &[], b"").ok();
+    request.free();
+    assert_eq!(exchange.answered().status, 204);
+    exchange.read().wait().status(END);
+    exchange.free();
+    request.connection
+}

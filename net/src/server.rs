@@ -128,7 +128,13 @@ fn certified(chain: &[u8], key: &[u8]) -> Result<Arc<CertifiedKey>, Failure> {
         .key_provider
         .load_private_key(key)
         .map_err(|e| Failure::invalid(format!("private key: {e}")))?;
-    Ok(Arc::new(CertifiedKey::new(chain, key)))
+    let certified = CertifiedKey::new(chain, key);
+    match certified.keys_match() {
+        // A key that cannot tell its public half is taken on trust.
+        Ok(()) | Err(rustls::Error::InconsistentKeys(rustls::InconsistentKeys::Unknown)) => {}
+        Err(e) => return Err(Failure::invalid(format!("identity: {e}"))),
+    }
+    Ok(Arc::new(certified))
 }
 
 fn identities(list: &[u8]) -> Result<Identities, Failure> {
@@ -746,6 +752,7 @@ pub struct Request {
     on_cancelled: Option<unsafe extern "C" fn(*mut c_void)>,
     reading: Mutex<Reading>,
     max_body_bytes: u64,
+    h2: bool,
     pub handshake: Mutex<Option<Handshake>>,
     pub life: Weak<Life>,
     control: Arc<Control>,
@@ -859,7 +866,15 @@ impl Request {
                     // Trailers are not passed on.
                     Err(_) => continue,
                 },
-                Poll::Ready(Some(Err(error))) => Ending::Failed(hyper_failure(&error)),
+                Poll::Ready(Some(Err(error))) => {
+                    let failure = hyper_failure(&error);
+                    // hyper keeps an HTTP/1.1 connection whose request body broke off, to
+                    // write the response; its peer is gone, which the request is to be told.
+                    if !self.h2 && failure.code == WN_E_CLOSED {
+                        self.control.raise(CLOSE);
+                    }
+                    Ending::Failed(failure)
+                }
                 Poll::Ready(None) => Ending::Ended,
                 Poll::Pending => {
                     if in_place || reading.patience.poll_expired(armed, cx).is_pending() {
@@ -1025,6 +1040,7 @@ async fn serve(
             patience: Patience::new(limits.read),
         }),
         max_body_bytes: limits.max_body_bytes,
+        h2,
         handshake: Mutex::new(handshake),
         life: connection.life.clone(),
         control: connection.control.clone(),

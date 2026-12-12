@@ -237,8 +237,8 @@ typedef struct wn_request_options {
 /* Starts the request. handle: the wn_exchange. WN_E_INVALID for a head the library cannot send. */
 wn_status wn_client_send(wn_client *client, const wn_request_options *request, wn_result *out);
 
-/* One chunk of a WN_BODY_STREAM body. It completes when the transport has taken the chunk, which
- * is the backpressure: the next chunk is produced after that. */
+/* One chunk of a WN_BODY_STREAM body. It completes once the chunk before it was taken by the
+ * transport, so at most one chunk is queued: that lag is the backpressure. */
 wn_status wn_exchange_write(wn_exchange *exchange, const uint8_t *bytes, size_t len, wn_result *out, void *context, wn_callback callback);
 /* The body's end. */
 void wn_exchange_finish(wn_exchange *exchange);
@@ -392,7 +392,8 @@ typedef struct wn_server_config {
   uint32_t max_head_bytes;
   uint32_t max_headers;
   /* A request body past this ends its read with WN_E_BODY_TOO_LARGE; one that declares more is
-   * refused before any of it is read. */
+   * refused before any of it is read. 0 for `max_head_bytes`, `max_headers` or `max_body_bytes`
+   * bounds nothing. */
   uint64_t max_body_bytes;
   /* A connection with no request in progress that has been silent this long is closed; 0 never. */
   uint32_t keep_alive_idle_timeout_ms;
@@ -436,12 +437,14 @@ wn_status wn_request_read(wn_request *request, wn_result *out, void *context, wn
 /* Answers with a whole response: `head` is a string list of the reason phrase (empty for the
  * standard one), then the header list; `body` may be empty. The library frames the body
  * (Content-Length unless given) and omits it where HTTP has none (HEAD, 204, 304). WN_OK once the
- * response is queued; whether the peer got it is not reported. Returns only WN_OK or WN_ERROR. */
+ * response is queued; whether the peer got it is not reported. WN_ERROR with WN_E_CLOSED when the
+ * peer is already gone. Returns only WN_OK or WN_ERROR. */
 wn_status wn_request_respond(wn_request *request, uint16_t status, const uint8_t *head, size_t head_len, const uint8_t *body, size_t body_len, wn_result *out);
 /* Answers with a head whose body is written with wn_request_write and ended with
  * wn_request_finish; `body_length` is its length when known, else -1. */
 wn_status wn_request_respond_stream(wn_request *request, uint16_t status, const uint8_t *head, size_t head_len, int64_t body_length, wn_result *out);
-/* One chunk of a streamed response body; completes when the transport has taken it. WN_ERROR with
+/* One chunk of a streamed response body. It completes once the chunk before it was taken by the
+ * transport, so at most one chunk is queued: that lag is the backpressure. WN_ERROR with
  * WN_E_CLOSED once the peer is gone. */
 wn_status wn_request_write(wn_request *request, const uint8_t *bytes, size_t len, wn_result *out, void *context, wn_callback callback);
 void wn_request_finish(wn_request *request);
