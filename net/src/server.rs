@@ -217,16 +217,26 @@ pub struct Control {
     level: AtomicU8,
     changed: Notify,
     /// Closes the transport of a connection a WebSocket took over.
-    upgraded: Mutex<Option<Box<dyn Fn() + Send + Sync>>>,
+    upgraded: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
 }
 
 impl Control {
     fn raise(&self, level: u8) {
         self.level.fetch_max(level, Ordering::SeqCst);
         self.changed.notify_one();
-        if level == CLOSE
-            && let Some(close) = &*lock(&self.upgraded)
-        {
+        if level == CLOSE {
+            let close = lock(&self.upgraded).clone();
+            if let Some(close) = close {
+                close();
+            }
+        }
+    }
+
+    /// Names what closes the transport of the connection a WebSocket took over; it runs at
+    /// once when the server already asked for that.
+    pub fn upgraded(&self, close: Arc<dyn Fn() + Send + Sync>) {
+        *lock(&self.upgraded) = Some(close.clone());
+        if self.level.load(Ordering::SeqCst) == CLOSE {
             close();
         }
     }

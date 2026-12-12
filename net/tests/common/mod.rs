@@ -1456,3 +1456,200 @@ pub fn round_trip(client: Handle, server: &TestServer, url: &str) -> u64 {
     exchange.free();
     request.connection
 }
+
+// ---- WebSockets ---------------------------------------------------------------------------
+
+pub const TEXT: u32 = 1;
+pub const BINARY: u32 = 2;
+pub const PING: u32 = 9;
+pub const PONG: u32 = 10;
+pub const SEND_UNTIL_WRITTEN: u32 = 1;
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct WebSocketConfig {
+    pub max_frame_bytes: u64,
+    pub max_message_bytes: u64,
+    pub send_buffer_bytes: u32,
+    pub close_timeout_ms: u32,
+}
+
+impl WebSocketConfig {
+    /// Roomy limits and a close that gives up after ten seconds.
+    pub fn roomy() -> Self {
+        WebSocketConfig {
+            max_frame_bytes: 64 << 20,
+            max_message_bytes: 64 << 20,
+            send_buffer_bytes: 1 << 20,
+            close_timeout_ms: 10_000,
+        }
+    }
+}
+
+#[repr(C)]
+pub struct WebSocketRequest {
+    pub head: *const u8,
+    pub head_len: usize,
+    pub unix_path: *const u8,
+    pub unix_path_len: usize,
+    pub trust: Handle,
+    pub connect_timeout_ms: u32,
+    pub refusal_body_bytes: u32,
+    pub config: WebSocketConfig,
+}
+
+unsafe extern "C" {
+    pub fn wn_websocket_connect(request: *const WebSocketRequest, out: *mut WnResult) -> u32;
+    pub fn wn_websocket_opened(
+        w: Handle,
+        out: *mut WnResult,
+        cx: *mut c_void,
+        cb: Option<Callback>,
+    ) -> u32;
+    pub fn wn_websocket_receive(
+        w: Handle,
+        out: *mut WnResult,
+        cx: *mut c_void,
+        cb: Option<Callback>,
+    ) -> u32;
+    pub fn wn_websocket_send(
+        w: Handle,
+        kind: u32,
+        bytes: *const u8,
+        len: usize,
+        flags: u32,
+        out: *mut WnResult,
+        cx: *mut c_void,
+        cb: Option<Callback>,
+    ) -> u32;
+    pub fn wn_websocket_close(
+        w: Handle,
+        code: u16,
+        reason: *const u8,
+        reason_len: usize,
+        out: *mut WnResult,
+        cx: *mut c_void,
+        cb: Option<Callback>,
+    ) -> u32;
+    pub fn wn_websocket_abort(websocket: Handle);
+    pub fn wn_websocket_free(websocket: Handle);
+    pub fn wn_request_upgrade(
+        request: Handle,
+        headers: *const u8,
+        headers_len: usize,
+        config: *const WebSocketConfig,
+        out: *mut WnResult,
+    ) -> u32;
+}
+
+/// A WebSocket to open.
+pub struct Dialing {
+    pub head: Vec<u8>,
+    pub unix_path: Vec<u8>,
+    pub trust: Handle,
+    pub connect_timeout_ms: u32,
+    pub refusal_body_bytes: u32,
+    pub config: WebSocketConfig,
+}
+
+impl Dialing {
+    pub fn new(url: &str, headers: &[&str]) -> Self {
+        let mut head = vec![url];
+        head.extend(headers);
+        Dialing {
+            head: list(&head),
+            unix_path: Vec::new(),
+            trust: Handle::NULL,
+            connect_timeout_ms: 0,
+            refusal_body_bytes: 1024,
+            config: WebSocketConfig::roomy(),
+        }
+    }
+
+    pub fn try_connect(&self) -> Got {
+        let request = WebSocketRequest {
+            head: self.head.as_ptr(),
+            head_len: self.head.len(),
+            unix_path: self.unix_path.as_ptr(),
+            unix_path_len: self.unix_path.len(),
+            trust: self.trust,
+            connect_timeout_ms: self.connect_timeout_ms,
+            refusal_body_bytes: self.refusal_body_bytes,
+            config: self.config,
+        };
+        now(|out| unsafe { wn_websocket_connect(&request, out) })
+    }
+
+    #[track_caller]
+    pub fn connect(&self) -> Socket {
+        Socket(self.try_connect().ok().handle)
+    }
+}
+
+#[derive(Clone, Copy)]
+pub struct Socket(pub Handle);
+
+impl Socket {
+    pub fn opened(&self) -> Op {
+        start(|out, cx, cb| unsafe { wn_websocket_opened(self.0, out, cx, cb) })
+    }
+
+    pub fn receive(&self) -> Op {
+        start(|out, cx, cb| unsafe { wn_websocket_receive(self.0, out, cx, cb) })
+    }
+
+    /// The next message, which must come: its kind and payload.
+    #[track_caller]
+    pub fn message(&self) -> (u32, Vec<u8>) {
+        let got = self.receive().wait().ok();
+        (got.code, got.bytes)
+    }
+
+    pub fn send_with(&self, kind: u32, bytes: &[u8], flags: u32) -> Op {
+        start(|out, cx, cb| unsafe {
+            wn_websocket_send(
+                self.0,
+                kind,
+                bytes.as_ptr(),
+                bytes.len(),
+                flags,
+                out,
+                cx,
+                cb,
+            )
+        })
+    }
+
+    pub fn send(&self, kind: u32, bytes: &[u8]) -> Op {
+        self.send_with(kind, bytes, 0)
+    }
+
+    pub fn close(&self, code: u16, reason: &str) -> Op {
+        start(|out, cx, cb| unsafe {
+            wn_websocket_close(self.0, code, reason.as_ptr(), reason.len(), out, cx, cb)
+        })
+    }
+
+    pub fn abort(&self) {
+        unsafe { wn_websocket_abort(self.0) }
+    }
+
+    pub fn free(&self) {
+        unsafe { wn_websocket_free(self.0) }
+    }
+}
+
+impl Arrived {
+    /// Answers 101 with `headers` added.
+    pub fn try_upgrade(&self, headers: &[&str], config: WebSocketConfig) -> Got {
+        let headers = list(headers);
+        now(|out| unsafe {
+            wn_request_upgrade(self.request, headers.as_ptr(), headers.len(), &config, out)
+        })
+    }
+
+    #[track_caller]
+    pub fn upgrade(&self, headers: &[&str], config: WebSocketConfig) -> Socket {
+        Socket(self.try_upgrade(headers, config).ok().handle)
+    }
+}

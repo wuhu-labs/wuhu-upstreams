@@ -21,10 +21,10 @@ socket2 = { version = "0.6.5", features = ["all"] }
 tokio = { version = "1.54.1", features = ["rt-multi-thread", "net", "sync", "time", "io-util", "macros"] }
 tower-service = "0.3.3"
 tokio-rustls = { version = "0.26.6", default-features = false, features = ["ring", "tls12"] }
-tokio-tungstenite = { version = "0.30.0", default-features = false }
 tungstenite = { version = "0.30.0", default-features = false, features = ["handshake"] }
 
 [dev-dependencies]
+tokio = { version = "1.54.1", features = ["test-util"] }
 libc = "0.2.191"
 rcgen = "0.14.10"
 

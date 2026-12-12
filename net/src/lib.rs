@@ -8,7 +8,7 @@ mod op;
 mod pipe;
 mod server;
 mod stream;
-mod stub;
 mod text;
 mod tls;
 mod udp;
+mod websocket;

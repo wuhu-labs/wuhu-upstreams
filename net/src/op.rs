@@ -81,6 +81,28 @@ pub struct wn_result {
 
 pub type wn_callback = Option<unsafe extern "C" fn(*mut c_void, *const wn_result)>;
 
+#[cfg(test)]
+impl wn_result {
+    /// What a test's callback reads of the result it was handed: the status, the code, the
+    /// value and the buffer's bytes, the buffer released.
+    ///
+    /// # Safety
+    /// `result` is a delivered result whose buffer was not freed.
+    pub unsafe fn taken(result: *const wn_result) -> (wn_status, u32, u64, Vec<u8>) {
+        // SAFETY: a delivered result is valid for the call, and its buffer holds an
+        // initialised `Bytes` that this, its receiver, moves out exactly once.
+        unsafe {
+            let buffer = (*result).buffer.owner.assume_init_read();
+            (
+                (*result).status,
+                (*result).code,
+                (*result).value,
+                buffer.to_vec(),
+            )
+        }
+    }
+}
+
 #[unsafe(no_mangle)]
 pub extern "C" fn wn_abi() -> u32 {
     WN_ABI
@@ -106,7 +128,7 @@ pub unsafe extern "C" fn wn_buffer_free(buffer: *mut wn_buffer) {
 }
 
 /// What an operation ends with; a handle is a raw pointer the receiver comes to own.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct Outcome {
     pub status: wn_status,
     pub code: u32,
