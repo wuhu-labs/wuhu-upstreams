@@ -131,6 +131,21 @@ fn masking_key() -> [u8; 4] {
     })
 }
 
+/// The least one read asks the transport for, whatever the frame in hand still misses: many
+/// small frames then cost one system call, and a peer that sends in bulk is not left behind a
+/// reader that takes its bytes in sips (which some kernels answer with a stalled sender).
+const READ: u64 = 128 * 1024;
+
+/// A payload as its receiver will hold it: a small one is copied out of the allocation it was
+/// read into, so that keeping it keeps nothing else; a large one takes its part along.
+fn detached(payload: BytesMut) -> Bytes {
+    if (payload.len() as u64) < READ / 8 {
+        Bytes::copy_from_slice(&payload)
+    } else {
+        payload.freeze()
+    }
+}
+
 fn apply_mask(bytes: &mut [u8], mask: [u8; 4]) {
     let wide = u64::from_ne_bytes([
         mask[0], mask[1], mask[2], mask[3], mask[0], mask[1], mask[2], mask[3],
@@ -408,8 +423,8 @@ impl Parser {
                 apply_mask(&mut payload, mask);
             }
             match header.opcode {
-                OpCode::Control(Control::Ping) => return Ok(Some(Event::Ping(payload.freeze()))),
-                OpCode::Control(Control::Close) => return Self::close(payload.freeze()).map(Some),
+                OpCode::Control(Control::Ping) => return Ok(Some(Event::Ping(detached(payload)))),
+                OpCode::Control(Control::Close) => return Self::close(detached(payload)).map(Some),
                 OpCode::Control(_) => {}
                 OpCode::Data(Data::Continue) => {
                     let partial = self.partial.as_mut().expect("admitted");
@@ -424,7 +439,7 @@ impl Parser {
                 OpCode::Data(data) => {
                     let text = data == Data::Text;
                     if header.is_final {
-                        return Self::message(text, payload.freeze()).map(Some);
+                        return Self::message(text, detached(payload)).map(Some);
                     }
                     let mut partial = Partial {
                         text,
@@ -817,14 +832,15 @@ impl Session {
             let Link::Open(wire) = &mut self.link else {
                 return Poll::Pending;
             };
-            let want = self.parser.missing().clamp(16 * 1024, 256 * 1024) as usize;
+            let want = self.parser.missing().clamp(READ, 2 * READ) as usize;
             let incoming = &mut self.parser.incoming;
-            let filled = incoming.len();
-            incoming.resize(filled + want, 0);
-            let mut buffer = ReadBuf::new(&mut incoming[filled..]);
+            incoming.reserve(want);
+            let mut buffer = ReadBuf::uninit(&mut incoming.spare_capacity_mut()[..want]);
             let polled = Pin::new(&mut **wire).poll_read(cx, &mut buffer);
             let count = buffer.filled().len();
-            incoming.truncate(filled + count);
+            // SAFETY: `poll_read` initialised the first `count` bytes of the buffer's spare
+            // capacity, which is where `buffer` points.
+            unsafe { incoming.advance_mut(count) };
             match polled {
                 Poll::Ready(Ok(())) if count == 0 => {
                     self.shut(Shut::Ended);
