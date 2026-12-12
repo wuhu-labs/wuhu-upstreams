@@ -1,0 +1,16 @@
+[package]
+name = "wuhu_net"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+bytes = "1.12.2"
+futures-util = { version = "0.3.34", default-features = false, features = ["std"] }
+tokio = { version = "1.54.1", features = ["rt-multi-thread", "net", "sync", "time", "io-util", "macros"] }
+
+[lib]
+crate-type = ["staticlib", "rlib"]
+
+[profile.release]
+panic = "unwind"
+strip = "debuginfo"
