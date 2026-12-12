@@ -90,6 +90,17 @@ macro_rules! each {
     };
 }
 
+impl Transport {
+    /// Whether the socket is readable as far as the runtime knows; the task is woken when it
+    /// is, as by a read that has to wait.
+    pub fn poll_read_ready(&self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        match self {
+            Transport::Tcp(stream) => stream.poll_read_ready(cx),
+            Transport::Unix(stream) => stream.poll_read_ready(cx),
+        }
+    }
+}
+
 impl AsyncRead for Transport {
     fn poll_read(
         self: Pin<&mut Self>,

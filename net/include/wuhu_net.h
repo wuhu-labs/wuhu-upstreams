@@ -571,7 +571,8 @@ wn_status wn_stream_connect(const wn_connect_options *options, wn_result *out);
 wn_status wn_stream_opened(wn_stream *stream, wn_result *out, void *context, wn_callback callback);
 /* Up to `max` bytes: WN_OK with a non-empty buffer, or WN_END once the peer finished writing (a
  * TLS peer by close_notify; without it the read ends with WN_E_UNCLEAN_CLOSE). The socket is read
- * only to answer this call. */
+ * only to answer this call. `wn_stream_read` returns at most 1 MiB however large `max` is; what
+ * it offers the socket is `max` up to that ceiling. */
 wn_status wn_stream_read(wn_stream *stream, size_t max, wn_result *out, void *context, wn_callback callback);
 /* Writes all of `bytes`; completes when the socket has taken them. The one operation that
  * cannot be probed, since a probe could not take back a prefix it wrote: with a NULL callback

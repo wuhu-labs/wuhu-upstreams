@@ -11,10 +11,11 @@ use std::{
 
 use bytes::{BufMut, Bytes, BytesMut};
 use tokio::{
-    io::{AsyncRead, AsyncWrite, ReadBuf},
+    io::{AsyncBufRead, AsyncRead, AsyncWrite, ReadBuf},
     sync::oneshot,
     task::AbortHandle,
 };
+use tokio_rustls::TlsStream;
 
 use crate::{
     connect::{Dial, Io, Target, dial, timeout},
@@ -35,6 +36,12 @@ const MOST: usize = 1024 * 1024;
 /// allocation with it, and whoever keeps it keeps at most this many times its bytes.
 const SPARSE: usize = 8;
 
+// Room for `MOST` bytes is made when a read has found the socket readable, never for a read
+// that waits: a thousand idle streams with a read each hold nothing for it. A stream keeps the
+// allocation from read to read while every read was sparse (so less than `MOST / SPARSE` of it
+// was ever written to), and gives it up at the first read that has to wait once a part of it
+// went out with a read.
+
 enum Socket {
     Connecting,
     Open(Io),
@@ -49,8 +56,119 @@ enum Opening {
 }
 
 struct Reader {
+    /// Empty between reads.
     buffer: BytesMut,
+    /// Whether a part of the buffer's allocation went out with a read.
+    lent: bool,
     ended: bool,
+    /// What ended a read under TLS after bytes, which were its answer: the next read's answer.
+    failed: Option<Failure>,
+}
+
+impl Reader {
+    fn release(&mut self) {
+        self.buffer = BytesMut::new();
+        self.lent = false;
+    }
+
+    /// The read has to wait.
+    fn waits(&mut self) -> Poll<Outcome> {
+        if self.lent {
+            self.release();
+        }
+        Poll::Pending
+    }
+
+    fn ends(&mut self) -> Poll<Outcome> {
+        self.ended = true;
+        self.release();
+        Poll::Ready(Outcome::end())
+    }
+
+    /// The bytes a read put in the buffer, as its answer.
+    fn taken(&mut self, limit: usize) -> Poll<Outcome> {
+        if self.buffer.len() < limit / SPARSE {
+            let copied = Bytes::copy_from_slice(&self.buffer);
+            self.buffer.clear();
+            return Poll::Ready(Outcome::bytes(copied));
+        }
+        self.lent = true;
+        Poll::Ready(Outcome::bytes(self.buffer.split().freeze()))
+    }
+
+    /// One read of a socket.
+    fn poll_plain(
+        &mut self,
+        transport: &mut Transport,
+        limit: usize,
+        cx: &mut Context<'_>,
+    ) -> Poll<Outcome> {
+        // Tokio's read asks the same before its system call: nothing is found later for it.
+        // An error here is the read's to tell.
+        if transport.poll_read_ready(cx).is_pending() {
+            return self.waits();
+        }
+        // The allocation again, once nobody holds a part of it; another one otherwise.
+        self.buffer.reserve(limit);
+        let room = self.buffer.spare_capacity_mut();
+        let mut chunk = ReadBuf::uninit(&mut room[..limit]);
+        match Pin::new(transport).poll_read(cx, &mut chunk) {
+            // It was readable when a read before this one emptied it.
+            Poll::Pending => {
+                self.release();
+                Poll::Pending
+            }
+            Poll::Ready(Ok(())) => {
+                let read = chunk.filled().len();
+                if read == 0 {
+                    return self.ends();
+                }
+                // SAFETY: `poll_read` initialised the first `read` bytes of the buffer's
+                // spare capacity, which is where `chunk` points.
+                unsafe { self.buffer.advance_mut(read) };
+                self.taken(limit)
+            }
+            Poll::Ready(Err(error)) => Poll::Ready(read_failure(&error, false).into()),
+        }
+    }
+
+    /// The plaintext that waits, and what more of it the socket has at once. The stream's own
+    /// `poll_read` would do the same into room made before any of it is known to wait.
+    fn poll_tls(
+        &mut self,
+        stream: &mut TlsStream<Transport>,
+        limit: usize,
+        cx: &mut Context<'_>,
+    ) -> Poll<Outcome> {
+        let mut stream = Pin::new(stream);
+        while self.buffer.len() < limit {
+            let waiting = match stream.as_mut().poll_fill_buf(cx) {
+                Poll::Ready(Ok(waiting)) if !waiting.is_empty() => waiting,
+                Poll::Pending if self.buffer.is_empty() => return self.waits(),
+                Poll::Ready(Ok(_)) if self.buffer.is_empty() => return self.ends(),
+                Poll::Ready(Err(error)) if self.buffer.is_empty() => {
+                    return Poll::Ready(read_failure(&error, true).into());
+                }
+                // After bytes, which are this read's answer: the end and the failure are the
+                // next read's.
+                Poll::Pending => break,
+                Poll::Ready(Ok(_)) => {
+                    self.ended = true;
+                    break;
+                }
+                Poll::Ready(Err(error)) => {
+                    self.failed = Some(read_failure(&error, true));
+                    break;
+                }
+            };
+            let room = limit - self.buffer.len();
+            self.buffer.reserve(room);
+            let taken = waiting.len().min(room);
+            self.buffer.extend_from_slice(&waiting[..taken]);
+            stream.as_mut().consume(taken);
+        }
+        self.taken(limit)
+    }
 }
 
 #[repr(C)]
@@ -79,7 +197,9 @@ impl Stream {
             opening: Mutex::new(opening),
             reader: Mutex::new(Reader {
                 buffer: BytesMut::new(),
+                lent: false,
                 ended: false,
+                failed: None,
             }),
             finished: Mutex::new(false),
             connecting: Mutex::new(None),
@@ -138,30 +258,13 @@ impl Stream {
             return Poll::Ready(Outcome::end());
         }
         self.with_socket(|io| {
-            let reader = &mut *reader;
+            if let Some(failure) = reader.failed.take() {
+                return Poll::Ready(failure.into());
+            }
             let limit = max.min(MOST);
-            // The allocation again, once nobody holds a part of it; another one otherwise.
-            reader.buffer.reserve(limit);
-            let room = reader.buffer.spare_capacity_mut();
-            let mut chunk = ReadBuf::uninit(&mut room[..limit]);
-            match Pin::new(&mut *io).poll_read(cx, &mut chunk) {
-                Poll::Pending => Poll::Pending,
-                Poll::Ready(Ok(())) => {
-                    let read = chunk.filled().len();
-                    if read == 0 {
-                        reader.ended = true;
-                        return Poll::Ready(Outcome::end());
-                    }
-                    if read < limit / SPARSE {
-                        let copied = Bytes::copy_from_slice(chunk.filled());
-                        return Poll::Ready(Outcome::bytes(copied));
-                    }
-                    // SAFETY: `poll_read` initialised the first `read` bytes of the buffer's
-                    // spare capacity, which is where `chunk` points.
-                    unsafe { reader.buffer.advance_mut(read) };
-                    Poll::Ready(Outcome::bytes(reader.buffer.split().freeze()))
-                }
-                Poll::Ready(Err(error)) => Poll::Ready(read_failure(&error, io.is_tls()).into()),
+            match io {
+                Io::Plain(transport) => reader.poll_plain(transport, limit, cx),
+                Io::Tls(stream) => reader.poll_tls(stream, limit, cx),
             }
         })
     }
@@ -562,4 +665,47 @@ pub unsafe extern "C" fn wn_listener_abort(listener: *const Listener) {
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn wn_listener_free(listener: *const Listener) {
     crate::op::guard((), || unsafe { release(listener) }.end(true))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::future::poll_fn;
+
+    use tokio::{io::AsyncWriteExt, net::UnixStream};
+
+    use super::*;
+
+    fn room(stream: &Stream) -> usize {
+        lock(&stream.reader).buffer.capacity()
+    }
+
+    /// A read that finds nothing.
+    async fn waits(stream: &Stream) {
+        let waiting = poll_fn(|cx| Poll::Ready(stream.poll_read(MOST, cx).is_pending()));
+        assert!(waiting.await);
+    }
+
+    async fn read(stream: &Stream, max: usize) -> Bytes {
+        poll_fn(|cx| stream.poll_read(max, cx)).await.buffer
+    }
+
+    #[tokio::test]
+    async fn room_is_made_once_bytes_wait_and_kept_only_while_reads_are_small() {
+        let (ours, mut theirs) = UnixStream::pair().unwrap();
+        let stream = Stream::open(Io::Plain(Transport::Unix(ours)));
+        waits(&stream).await;
+        assert_eq!(room(&stream), 0, "a read that waits has made none");
+
+        theirs.write_all(b"little").await.unwrap();
+        assert_eq!(read(&stream, MOST).await, &b"little"[..]);
+        waits(&stream).await;
+        assert!(room(&stream) >= MOST, "kept after a small read");
+
+        // Half of what the read offers: it takes its part of the allocation with it.
+        theirs.write_all(&[7; 4096]).await.unwrap();
+        assert_eq!(read(&stream, 8192).await.len(), 4096);
+        assert!(room(&stream) > 0);
+        waits(&stream).await;
+        assert_eq!(room(&stream), 0, "given up at the wait after a large read");
+    }
 }

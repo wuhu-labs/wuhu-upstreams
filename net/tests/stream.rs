@@ -316,6 +316,32 @@ fn tls_agrees_alpn_and_tells_a_clean_close_from_an_unclean_one() {
 }
 
 #[test]
+fn what_a_tls_peer_sent_before_it_closed_is_read_before_its_close() {
+    let (chain, key) = identity(&["localhost"]);
+    let roots = trust(TRUST_ROOTS, &chain);
+    for clean in [true, false] {
+        let (port, peer) = tls_peer(&chain, &key, 4, b"pong", clean);
+        let alpn = list(&["first", "second"]);
+        let stream =
+            connecting(&ConnectOptions::tcp(b"127.0.0.1", port).tls(b"localhost", roots, &alpn));
+        opened(stream).ok();
+        write(stream, b"ping").wait().ok();
+        finish(stream).ok();
+        // The peer closes once ours finished: its reply and its close then wait together.
+        peer.join().unwrap();
+        assert_eq!(read(stream, 16).wait().ok().bytes, b"pong");
+        let after = read(stream, 16).wait();
+        if clean {
+            assert_eq!(after.status, END);
+        } else {
+            after.error(E_UNCLEAN_CLOSE);
+        }
+        unsafe { wn_stream_free(stream) };
+    }
+    unsafe { wn_trust_free(roots) };
+}
+
+#[test]
 fn a_certificate_is_checked_against_the_trust_and_the_name() {
     let (chain, key) = identity(&["localhost"]);
     let roots = trust(TRUST_ROOTS, &chain);
