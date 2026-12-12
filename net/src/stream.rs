@@ -27,10 +27,13 @@ use crate::{
     tls::{Trust, client_config, server_name, verifier},
 };
 
-/// What one read asks the socket for at most, and the allocation reads carve their chunks from.
-const CHUNK: usize = 64 * 1024;
-/// Below this much room left in the allocation a read takes a new one.
-const ROOM: usize = 4 * 1024;
+/// The most one read asks the socket for. A read offers all the caller allows up to this: one
+/// that leaves bytes waiting makes more system calls, and makes some kernels stall the sender.
+const MOST: usize = 1024 * 1024;
+/// A read that filled less than one part in this many of the room it offered is copied out of
+/// the allocation, which the next read then has whole; a fuller one takes its part of the
+/// allocation with it, and whoever keeps it keeps at most this many times its bytes.
+const SPARSE: usize = 8;
 
 enum Socket {
     Connecting,
@@ -136,11 +139,10 @@ impl Stream {
         }
         self.with_socket(|io| {
             let reader = &mut *reader;
-            if reader.buffer.capacity() < max.min(ROOM) {
-                reader.buffer.reserve(max.min(CHUNK));
-            }
+            let limit = max.min(MOST);
+            // The allocation again, once nobody holds a part of it; another one otherwise.
+            reader.buffer.reserve(limit);
             let room = reader.buffer.spare_capacity_mut();
-            let limit = room.len().min(max);
             let mut chunk = ReadBuf::uninit(&mut room[..limit]);
             match Pin::new(&mut *io).poll_read(cx, &mut chunk) {
                 Poll::Pending => Poll::Pending,
@@ -149,6 +151,10 @@ impl Stream {
                     if read == 0 {
                         reader.ended = true;
                         return Poll::Ready(Outcome::end());
+                    }
+                    if read < limit / SPARSE {
+                        let copied = Bytes::copy_from_slice(chunk.filled());
+                        return Poll::Ready(Outcome::bytes(copied));
                     }
                     // SAFETY: `poll_read` initialised the first `read` bytes of the buffer's
                     // spare capacity, which is where `chunk` points.

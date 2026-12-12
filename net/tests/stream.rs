@@ -502,6 +502,28 @@ fn a_stream_adopts_a_socket_its_caller_connected() {
     }
 }
 
+/// On Linux, where a Unix socket holds this much for a reader that has not come yet (macOS's
+/// holds 8 KiB).
+#[cfg(target_os = "linux")]
+#[test]
+fn a_read_takes_all_that_waits_up_to_what_was_asked() {
+    let (ours, mut theirs) = std::os::unix::net::UnixStream::pair().unwrap();
+    let stream = connecting(&ConnectOptions::connected(ours.into_raw_fd()));
+    opened(stream).ok();
+    let sent = vec![7u8; 100 * 1024];
+    theirs.write_all(&sent).unwrap();
+    assert_eq!(read(stream, 1 << 20).wait().ok().bytes.len(), sent.len());
+    theirs.write_all(&sent).unwrap();
+    assert_eq!(read(stream, 60_000).wait().ok().bytes.len(), 60_000);
+    assert_eq!(
+        read(stream, usize::MAX).wait().ok().bytes.len(),
+        sent.len() - 60_000
+    );
+    theirs.write_all(b"little").unwrap();
+    assert_eq!(read(stream, 1 << 20).wait().ok().bytes, b"little");
+    unsafe { wn_stream_free(stream) };
+}
+
 /// A pair of connected sockets: the descriptor to hand over, and the other end with a bound
 /// on its reads (set now: macOS refuses the option on a socket whose peer left).
 fn handed_over() -> (std::os::fd::RawFd, std::os::unix::net::UnixStream) {
