@@ -470,7 +470,10 @@ wn_status wn_stream_opened(wn_stream *stream, wn_result *out, void *context, wn_
  * TLS peer by close_notify; without it the read ends with WN_E_UNCLEAN_CLOSE). The socket is read
  * only to answer this call. */
 wn_status wn_stream_read(wn_stream *stream, size_t max, wn_result *out, void *context, wn_callback callback);
-/* Writes all of `bytes`; completes when the socket has taken them. */
+/* Writes all of `bytes`; completes when the socket has taken them. The one operation that
+ * cannot be probed, since a probe could not take back a prefix it wrote: with a NULL callback
+ * it is WN_ERROR, WN_E_INVALID, and nothing is written. With a callback it still answers in
+ * place when the socket takes everything at once, and otherwise copies only the rest. */
 wn_status wn_stream_write(wn_stream *stream, const uint8_t *bytes, size_t len, wn_result *out, void *context, wn_callback callback);
 /* Finishes the write side (close_notify over TLS, then FIN); reads go on. */
 wn_status wn_stream_finish(wn_stream *stream, wn_result *out, void *context, wn_callback callback);

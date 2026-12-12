@@ -1,0 +1,442 @@
+//! Byte streams, listeners and UDP over real sockets.
+
+mod common;
+
+use std::{
+    io::{Read, Write},
+    net::{TcpListener, UdpSocket},
+    os::fd::IntoRawFd,
+    sync::Arc,
+    time::Duration,
+};
+
+use common::*;
+use rustls::pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject};
+
+#[test]
+fn a_stream_connects_writes_reads_and_half_closes() {
+    let (listener, port) = tcp_listener();
+    let accepting = accept(listener);
+    assert!(accepting.pending(), "nobody connected yet");
+    let client = connecting(&ConnectOptions::tcp(b"127.0.0.1", port));
+    let info = opened(client).ok().strings();
+    let accepted = accepting.wait().ok();
+    let server = accepted.handle;
+    assert_eq!(info.len(), 3, "local, remote and ALPN");
+    assert_eq!(info[1], format!("127.0.0.1:{port}"));
+    assert_eq!(info[2], "", "no ALPN without TLS");
+    assert_eq!(
+        accepted.strings(),
+        [info[1].clone(), info[0].clone()],
+        "the accept's addresses mirror the connect's"
+    );
+    assert_eq!(opened(client).ok().strings(), info, "opened answers again");
+    assert_eq!(
+        opened(server).ok().strings()[0],
+        info[1],
+        "an accepted stream is open"
+    );
+
+    write(client, b"hello").wait().ok();
+    assert_eq!(read_exactly(server, 5), b"hello");
+    finish(client).ok();
+    assert_eq!(
+        read(server, 16).wait().status,
+        END,
+        "the peer finished writing"
+    );
+    assert_eq!(
+        read(server, 16).wait().status,
+        END,
+        "and the end is read again"
+    );
+    assert_eq!(
+        write(client, b"more").wait().error(E_STATE).value,
+        0,
+        "no write after finish"
+    );
+
+    write(server, b"still here").wait().ok();
+    finish(server).ok();
+    assert_eq!(
+        read_to_end(client),
+        b"still here",
+        "reads go on after the own finish"
+    );
+    unsafe {
+        wn_stream_free(client);
+        wn_stream_free(server);
+        wn_listener_free(listener);
+    }
+}
+
+#[test]
+fn a_refused_connection_is_a_connect_error_with_its_errno() {
+    let port = TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    let stream = connecting(&ConnectOptions::tcp(b"127.0.0.1", port));
+    let refused = opened(stream).error(E_CONNECT);
+    assert_eq!(
+        refused.value,
+        libc::ECONNREFUSED as u64,
+        "{}",
+        refused.describe()
+    );
+    assert_eq!(
+        opened(stream).error(E_CONNECT).value,
+        refused.value,
+        "opened answers again"
+    );
+    assert_eq!(
+        read(stream, 1).wait().status,
+        CANCELLED,
+        "a stream that never opened reads nothing"
+    );
+    unsafe { wn_stream_free(stream) };
+}
+
+#[test]
+fn a_name_that_does_not_resolve_is_a_resolve_error() {
+    let stream = connecting(&ConnectOptions::tcp(b"nothing.invalid", 80));
+    opened(stream).error(E_RESOLVE);
+    unsafe { wn_stream_free(stream) };
+}
+
+#[test]
+fn a_handshake_nobody_answers_ends_at_the_connect_timeout() {
+    let silent = TcpListener::bind("127.0.0.1:0").unwrap();
+    let anyone = trust(TRUST_ANYONE, "");
+    let mut options = ConnectOptions::tcp(b"127.0.0.1", silent.local_addr().unwrap().port())
+        .tls(b"", anyone, b"");
+    options.connect_timeout_ms = 50;
+    let stream = connecting(&options);
+    opened(stream).error(E_CONNECT_TIMEOUT);
+    unsafe {
+        wn_stream_free(stream);
+        wn_trust_free(anyone);
+    }
+}
+
+#[test]
+fn connect_options_are_checked_before_anything_starts() {
+    let both = ConnectOptions {
+        unix_path: b"/x".as_ptr(),
+        unix_path_len: 2,
+        ..ConnectOptions::tcp(b"127.0.0.1", 1)
+    };
+    now(|out| unsafe { wn_stream_connect(&both, out) }).error(E_INVALID);
+    now(|out| unsafe { wn_stream_connect(&ConnectOptions::tcp(b"", 1), out) }).error(E_INVALID);
+    let roots = trust(TRUST_ROOTS, &identity(&["localhost"]).0);
+    let nameless = ConnectOptions::tcp(b"127.0.0.1", 1).tls(b"", roots, b"");
+    now(|out| unsafe { wn_stream_connect(&nameless, out) }).error(E_INVALID);
+    let alpn =
+        ConnectOptions::tcp(b"127.0.0.1", 1).tls(b"localhost", roots, b"\x01\0\0\0\x09\0\0\0h2");
+    now(|out| unsafe { wn_stream_connect(&alpn, out) }).error(E_INVALID);
+    unsafe { wn_trust_free(roots) };
+}
+
+#[test]
+fn a_peer_that_resets_ends_the_read_with_the_system_error() {
+    let peer = TcpListener::bind("127.0.0.1:0").unwrap();
+    let stream = connect(peer.local_addr().unwrap().port());
+    let (accepted, _) = peer.accept().unwrap();
+    let pending = read(stream, 16);
+    socket2::SockRef::from(&accepted)
+        .set_linger(Some(Duration::ZERO))
+        .unwrap();
+    drop(accepted);
+    let reset = pending.wait().error(E_IO);
+    assert_eq!(reset.value, libc::ECONNRESET as u64, "{}", reset.describe());
+    unsafe { wn_stream_free(stream) };
+}
+
+#[test]
+fn unix_sockets_listen_connect_and_name_their_path() {
+    let path = socket_path("stream");
+    let path_bytes = path.to_str().unwrap().as_bytes();
+    let (listener, address) = listener(ListenOptions::unix(path_bytes));
+    assert_eq!(address, format!("unix:{}", path.display()));
+    let taken =
+        now(|out| unsafe { wn_listener_bind(&ListenOptions::unix(path_bytes), out) }).error(E_IO);
+    assert_eq!(
+        taken.value,
+        libc::EADDRINUSE as u64,
+        "the path must not exist"
+    );
+
+    let accepting = accept(listener);
+    let client = connecting(&ConnectOptions::unix(path_bytes));
+    let info = opened(client).ok().strings();
+    assert_eq!(info[1], address, "the remote address is the path");
+    let server = accepting.wait().ok();
+    assert_eq!(server.strings()[0], address);
+    write(client, b"over unix").wait().ok();
+    assert_eq!(read_exactly(server.handle, 9), b"over unix");
+    unsafe {
+        wn_stream_free(client);
+        wn_stream_free(server.handle);
+        wn_listener_free(listener);
+    }
+    assert!(path.exists(), "closing unlinks nothing");
+    std::fs::remove_file(path).unwrap();
+}
+
+#[test]
+fn a_listener_adopts_a_listening_socket() {
+    let socket = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = socket.local_addr().unwrap().port();
+    let (listener, address) = listener(ListenOptions::adopted(socket.into_raw_fd()));
+    assert_eq!(address, format!("127.0.0.1:{port}"));
+    let accepting = accept(listener);
+    let client = connect(port);
+    let server = accepting.wait().ok().handle;
+    unsafe {
+        wn_stream_free(client);
+        wn_stream_free(server);
+        wn_listener_free(listener);
+    }
+}
+
+#[test]
+fn two_listeners_share_a_port_only_with_reuse_port() {
+    let shared = ListenOptions {
+        reuse_port: true,
+        ..ListenOptions::tcp("127.0.0.1", 0)
+    };
+    let (first, address) = listener(shared);
+    let port = port_of(&address);
+    let again = ListenOptions {
+        reuse_port: true,
+        ..ListenOptions::tcp("127.0.0.1", port)
+    };
+    let (second, _) = listener(again);
+    let alone = now(|out| unsafe { wn_listener_bind(&ListenOptions::tcp("127.0.0.1", port), out) })
+        .error(E_IO);
+    assert_eq!(alone.value, libc::EADDRINUSE as u64);
+    let nowhere = ListenOptions {
+        host_len: 0,
+        ..ListenOptions::tcp("", 0)
+    };
+    now(|out| unsafe { wn_listener_bind(&nowhere, out) }).error(E_INVALID);
+    unsafe {
+        wn_listener_free(first);
+        wn_listener_free(second);
+    }
+}
+
+#[test]
+fn an_aborted_listener_cancels_its_accept_and_closes_its_port() {
+    let (listener, port) = tcp_listener();
+    let accepting = accept(listener);
+    unsafe { wn_listener_abort(listener) };
+    assert_eq!(accepting.wait().status, CANCELLED);
+    assert_eq!(
+        accept(listener).wait().status,
+        CANCELLED,
+        "later accepts are cancelled too"
+    );
+    let stream = connecting(&ConnectOptions::tcp(b"127.0.0.1", port));
+    opened(stream).error(E_CONNECT);
+    unsafe {
+        wn_stream_free(stream);
+        wn_listener_free(listener);
+    }
+}
+
+/// A blocking TLS server for one connection: it reads `expect` bytes, answers `reply`, then
+/// closes with or without close_notify.
+fn tls_peer(
+    chain: &str,
+    key: &str,
+    expect: usize,
+    reply: &'static [u8],
+    close_notify: bool,
+) -> (u16, std::thread::JoinHandle<Option<Vec<u8>>>) {
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let mut config = rustls::ServerConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_no_client_auth()
+        .with_single_cert(
+            CertificateDer::pem_slice_iter(chain.as_bytes())
+                .map(Result::unwrap)
+                .collect(),
+            PrivateKeyDer::from_pem_slice(key.as_bytes()).unwrap(),
+        )
+        .unwrap();
+    config.alpn_protocols = vec![b"second".to_vec(), b"first".to_vec()];
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let thread = std::thread::spawn(move || {
+        let (socket, _) = listener.accept().unwrap();
+        let connection = rustls::ServerConnection::new(Arc::new(config)).unwrap();
+        let mut tls = rustls::StreamOwned::new(connection, socket);
+        let mut request = vec![0; expect];
+        tls.read_exact(&mut request).ok()?;
+        tls.write_all(reply).unwrap();
+        tls.flush().unwrap();
+        if close_notify {
+            tls.conn.send_close_notify();
+            // The client may have closed already.
+            let _ = tls.conn.complete_io(&mut tls.sock);
+        }
+        let agreed = tls.conn.alpn_protocol().map(<[u8]>::to_vec);
+        // Until the client finished, so the socket closes with nothing unread: a FIN, no reset.
+        let _ = std::io::copy(&mut tls.sock, &mut std::io::sink());
+        agreed
+    });
+    (port, thread)
+}
+
+#[test]
+fn tls_agrees_alpn_and_tells_a_clean_close_from_an_unclean_one() {
+    let (chain, key) = identity(&["localhost"]);
+    let roots = trust(TRUST_ROOTS, &chain);
+    for clean in [true, false] {
+        let (port, peer) = tls_peer(&chain, &key, 4, b"pong", clean);
+        let alpn = list(&["first", "second"]);
+        let stream =
+            connecting(&ConnectOptions::tcp(b"127.0.0.1", port).tls(b"localhost", roots, &alpn));
+        let info = opened(stream).ok().strings();
+        assert_eq!(
+            info[2], "second",
+            "the server's preference among what was offered"
+        );
+        write(stream, b"ping").wait().ok();
+        assert_eq!(read_exactly(stream, 4), b"pong");
+        if clean {
+            assert_eq!(
+                read(stream, 16).wait().status,
+                END,
+                "close_notify ends the stream"
+            );
+        }
+        // The peer keeps its socket until ours finished; then it closes, without close_notify
+        // when it sent none before.
+        finish(stream).ok();
+        assert_eq!(peer.join().unwrap().as_deref(), Some(b"second".as_slice()));
+        if !clean {
+            read(stream, 16).wait().error(E_UNCLEAN_CLOSE);
+        }
+        unsafe { wn_stream_free(stream) };
+    }
+    unsafe { wn_trust_free(roots) };
+}
+
+#[test]
+fn a_certificate_is_checked_against_the_trust_and_the_name() {
+    let (chain, key) = identity(&["localhost"]);
+    let roots = trust(TRUST_ROOTS, &chain);
+    let anyone = trust(TRUST_ANYONE, "");
+    let strangers = trust(TRUST_ROOTS, &identity(&["localhost"]).0);
+    let attempt = |name: &[u8], trust: Handle| {
+        let (port, peer) = tls_peer(&chain, &key, 1, b"", true);
+        let stream = connecting(&ConnectOptions::tcp(b"127.0.0.1", port).tls(name, trust, b""));
+        let opened = opened(stream);
+        if opened.status == OK {
+            write(stream, b"x").wait().ok();
+        }
+        unsafe { wn_stream_free(stream) };
+        peer.join().unwrap();
+        opened
+    };
+    attempt(b"localhost", roots).ok();
+    attempt(b"other.example", roots).error(E_CERTIFICATE);
+    attempt(b"localhost", strangers).error(E_CERTIFICATE);
+    attempt(b"localhost", Handle::NULL).error(E_CERTIFICATE);
+    attempt(b"other.example", anyone).ok();
+    assert_eq!(
+        attempt(b"", anyone).ok().strings()[2],
+        "",
+        "no name, no ALPN offered"
+    );
+    now(|out| unsafe { wn_trust_new(TRUST_ROOTS, b"junk".as_ptr(), 4, out) }).error(E_INVALID);
+    now(|out| unsafe { wn_trust_new(9, std::ptr::null(), 0, out) }).error(E_INVALID);
+    unsafe {
+        wn_trust_free(roots);
+        wn_trust_free(anyone);
+        wn_trust_free(strangers);
+    }
+}
+
+#[test]
+fn a_tls_handshake_with_a_peer_that_speaks_no_tls_is_a_tls_error() {
+    let peer = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = peer.local_addr().unwrap().port();
+    let thread = std::thread::spawn(move || {
+        let (mut socket, _) = peer.accept().unwrap();
+        socket
+            .write_all(b"HTTP/1.1 400 Bad Request\r\n\r\n")
+            .unwrap();
+    });
+    let anyone = trust(TRUST_ANYONE, "");
+    let stream = connecting(&ConnectOptions::tcp(b"127.0.0.1", port).tls(b"", anyone, b""));
+    opened(stream).error(E_TLS);
+    thread.join().unwrap();
+    unsafe {
+        wn_stream_free(stream);
+        wn_trust_free(anyone);
+    }
+}
+
+#[test]
+fn udp_sends_and_receives_datagrams_truncated_to_what_was_asked() {
+    let peer = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let connected = now(|out| unsafe {
+        wn_udp_connect(
+            b"127.0.0.1".as_ptr(),
+            9,
+            peer.local_addr().unwrap().port(),
+            out,
+        )
+    })
+    .ok();
+    let udp = connected.handle;
+    let local = connected.text();
+    assert!(
+        local.starts_with("0.0.0.0:") || local.starts_with("127.0.0.1:"),
+        "{local}"
+    );
+
+    assert!(
+        probe(|out, cx, cb| unsafe { wn_udp_receive(udp, 64, out, cx, cb) }).is_none(),
+        "nothing arrived yet"
+    );
+    let receiving = start(|out, cx, cb| unsafe { wn_udp_receive(udp, 64, out, cx, cb) });
+    call(|out, cx, cb| unsafe { wn_udp_send(udp, b"ping".as_ptr(), 4, out, cx, cb) }).ok();
+    let mut datagram = [0; 16];
+    let (len, from) = peer.recv_from(&mut datagram).unwrap();
+    assert_eq!(&datagram[..len], b"ping");
+    assert_eq!(from.port(), port_of(&local));
+    peer.send_to(b"pong", from).unwrap();
+    assert_eq!(receiving.wait().ok().bytes, b"pong");
+
+    peer.send_to(b"truncated", from).unwrap();
+    peer.send_to(b"", from).unwrap();
+    assert_eq!(
+        call(|out, cx, cb| unsafe { wn_udp_receive(udp, 5, out, cx, cb) })
+            .ok()
+            .bytes,
+        b"trunc"
+    );
+    assert_eq!(
+        call(|out, cx, cb| unsafe { wn_udp_receive(udp, 5, out, cx, cb) })
+            .ok()
+            .bytes,
+        b"",
+        "an empty datagram"
+    );
+
+    let receiving = start(|out, cx, cb| unsafe { wn_udp_receive(udp, 64, out, cx, cb) });
+    unsafe { wn_udp_abort(udp) };
+    assert_eq!(receiving.wait().status, CANCELLED);
+    assert_eq!(
+        call(|out, cx, cb| unsafe { wn_udp_send(udp, b"x".as_ptr(), 1, out, cx, cb) }).status,
+        CANCELLED
+    );
+    unsafe { wn_udp_free(udp) };
+    now(|out| unsafe { wn_udp_connect(b"localhost".as_ptr(), 9, 1, out) }).error(E_INVALID);
+}
