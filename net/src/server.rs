@@ -1068,14 +1068,21 @@ fn refusal(status: StatusCode, in_progress: InProgress) -> Response<ResponseBody
     response
 }
 
-/// Whether the request asks for a WebSocket over HTTP/1.1.
+/// Whether the request asks for a WebSocket over HTTP/1.1, as RFC 6455 section 4.2.1 has it.
 fn handshake(request: &mut http::Request<Incoming>) -> Option<Handshake> {
     let headers = request.headers();
+    let says = |name, token: &str| {
+        headers.get_all(name).iter().any(|value| {
+            value
+                .to_str()
+                .is_ok_and(|v| v.split(',').any(|t| t.trim().eq_ignore_ascii_case(token)))
+        })
+    };
     let websocket = request.version() == Version::HTTP_11
         && request.method() == Method::GET
-        && headers
-            .get(header::UPGRADE)
-            .is_some_and(|upgrade| upgrade.as_bytes().eq_ignore_ascii_case(b"websocket"));
+        && says(header::UPGRADE, "websocket")
+        && says(header::CONNECTION, "upgrade")
+        && says(header::SEC_WEBSOCKET_VERSION, "13");
     if !websocket {
         return None;
     }
