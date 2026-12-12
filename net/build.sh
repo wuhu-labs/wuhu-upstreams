@@ -20,7 +20,7 @@ build() {
 
 case "$kind" in
 apple)
-  cargo test --locked
+  cargo test --locked --no-fail-fast
   # The floors of wuhu-rust-ffi; clang refuses a compile that finds two platforms' variables.
   for t in aarch64-apple-darwin:MACOSX_DEPLOYMENT_TARGET=15.0 aarch64-apple-ios:IPHONEOS_DEPLOYMENT_TARGET=18.0 \
     aarch64-apple-ios-sim:IPHONEOS_DEPLOYMENT_TARGET=18.0 aarch64-apple-visionos:XROS_DEPLOYMENT_TARGET=2.0 \
@@ -31,7 +31,7 @@ apple)
   ;;
 linux)
   [ "$(uname -m)" = x86_64 ] || { echo "linux builds x86_64 only" >&2; exit 2; }
-  cargo test --locked
+  cargo test --locked --no-fail-fast
   build x86_64-unknown-linux-gnu
   ;;
 *)
