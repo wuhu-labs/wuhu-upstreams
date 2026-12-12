@@ -213,6 +213,10 @@ typedef struct wn_request_options {
   /* A bound from the send to the response head; 0 for none. Past it the exchange ends with
    * WN_E_DEADLINE. The body is not bounded. */
   uint32_t head_timeout_ms;
+  /* A bound on each wait for the response: a wn_exchange_head or wn_exchange_read that stays
+   * pending this long ends the exchange with WN_E_READ_TIMEOUT; 0 for none. A response that
+   * keeps arriving is not bounded, and nothing is timed while no call is pending. */
+  uint32_t read_timeout_ms;
   wn_body_kind body_kind;
   const uint8_t *body;
   size_t body_len;
@@ -288,8 +292,9 @@ typedef enum wn_message_kind {
 } wn_message_kind;
 
 /* The next message. WN_OK: code is WN_MESSAGE_TEXT (valid UTF-8) or WN_MESSAGE_BINARY, buffer the
- * payload. WN_END: the peer's close frame arrived (code its close code, 1005 for none, buffer its
- * reason) or the transport ended after ours. A ping is answered by the library and neither it nor
+ * payload. WN_END: the peer's close frame arrived (code its close code, 1005 for a frame without
+ * one, buffer its reason), or the transport ended after our close frame without one from the
+ * peer (code 0, empty buffer). A ping is answered by the library and neither it nor
  * a pong is delivered. The socket is read only to answer this call, so a caller that stops
  * asking stops the peer. */
 wn_status wn_websocket_receive(wn_websocket *websocket, wn_result *out, void *context, wn_callback callback);
@@ -304,8 +309,13 @@ wn_status wn_websocket_receive(wn_websocket *websocket, wn_result *out, void *co
  * stay queued. */
 wn_status wn_websocket_send(wn_websocket *websocket, wn_message_kind kind, const uint8_t *bytes, size_t len, uint32_t flags, wn_result *out, void *context, wn_callback callback);
 
-/* Sends a close frame and completes when the peer's arrived or close_timeout_ms passed; either
- * way the transport is closed then. `code` 0 sends a close frame without a code. */
+/* Sends a close frame and completes when the peer's arrived or close_timeout_ms passed;
+ * either way the transport is closed then. `code` 0 sends a close frame without a code. It
+ * queues behind sends still pending or unwritten (it is never WN_E_BUSY beside them); a
+ * send made after it is WN_E_STATE. While it waits, a message that arrives goes to a
+ * pending wn_websocket_receive and is dropped otherwise; the peer's close frame is kept,
+ * so a wn_websocket_receive made after the close completed still answers WN_END with its
+ * code. */
 wn_status wn_websocket_close(wn_websocket *websocket, uint16_t code, const uint8_t *reason, size_t reason_len, wn_result *out, void *context, wn_callback callback);
 
 /* Closes the transport without a close frame. */
