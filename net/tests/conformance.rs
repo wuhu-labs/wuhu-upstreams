@@ -211,7 +211,9 @@ impl Pair {
     /// The peer closes its socket, as one does that has seen the close through: ours is then
     /// closed without the second it would wait for a silent peer.
     fn peer_leaves(&mut self) {
-        let _ = self.peer.get_mut().shutdown(std::net::Shutdown::Both);
+        // Its write side alone: macOS refuses to shut a socket whose peer already ended it
+        // for reading too, and then ends neither side.
+        let _ = self.peer.get_mut().shutdown(std::net::Shutdown::Write);
     }
 
     fn done(mut self) {
