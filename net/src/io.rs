@@ -3,7 +3,7 @@
 use std::{
     ffi::c_int,
     io,
-    net::{IpAddr, SocketAddr},
+    net::{IpAddr, SocketAddr, ToSocketAddrs},
     os::fd::FromRawFd,
     path::Path,
     pin::Pin,
@@ -16,7 +16,10 @@ use tokio::{
     net::{TcpListener, TcpStream, UnixListener, UnixStream},
 };
 
-use crate::text::{Failure, utf8};
+use crate::{
+    op::WN_E_RESOLVE,
+    text::{Failure, utf8},
+};
 
 /// A connected TCP or Unix stream socket.
 pub enum Transport {
@@ -186,7 +189,20 @@ pub fn listen(spec: &Listen<'_>) -> Result<Listening, Failure> {
         })();
         return bound.map(Listening::Unix).map_err(|e| Failure::io(&e));
     }
-    let address = SocketAddr::new(ip(spec.host)?, spec.port);
+    let address = match ip(spec.host) {
+        Ok(ip) => SocketAddr::new(ip, spec.port),
+        // A name: looked up here and now, as the header says, and bound at its first address.
+        Err(_) => {
+            let host = utf8(spec.host)?;
+            (host, spec.port)
+                .to_socket_addrs()
+                .map_err(|e| Failure::new(WN_E_RESOLVE, 0, format!("resolve {host}: {e}")))?
+                .next()
+                .ok_or_else(|| {
+                    Failure::new(WN_E_RESOLVE, 0, format!("resolve {host}: no address"))
+                })?
+        }
+    };
     let bound = (|| {
         let socket = Socket::new(
             Domain::for_address(address),

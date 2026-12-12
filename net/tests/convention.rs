@@ -3,7 +3,7 @@
 
 mod common;
 
-use std::{mem::MaybeUninit, ptr, time::Duration};
+use std::{ffi::c_void, mem::MaybeUninit, ptr, sync::mpsc, time::Duration};
 
 use common::*;
 
@@ -168,17 +168,18 @@ fn a_cancel_racing_the_answer_delivers_exactly_one_and_loses_no_byte() {
 }
 
 #[test]
-fn abort_cancels_what_is_pending_and_everything_after() {
+fn abort_ends_what_is_pending_and_everything_after_with_a_state_error() {
     let (client, server) = pair();
     let pending = read(server, 8);
     unsafe { wn_stream_abort(server) };
-    assert_eq!(
-        pending.wait_for(Duration::from_secs(10)).unwrap().status,
-        CANCELLED
-    );
-    assert_eq!(read(server, 8).wait().status, CANCELLED);
-    assert_eq!(write(server, b"x").wait().status, CANCELLED);
-    assert_eq!(finish(server).status, CANCELLED);
+    pending
+        .wait_for(Duration::from_secs(10))
+        .unwrap()
+        .error(E_STATE);
+    read(server, 8).wait().error(E_STATE);
+    write(server, b"x").wait().error(E_STATE);
+    finish(server).error(E_STATE);
+    opened(server).error(E_STATE);
     unsafe { wn_stream_abort(server) };
     assert_eq!(
         read(client, 8).wait().status,
@@ -343,4 +344,53 @@ fn every_result_carries_a_buffer_to_free_also_an_empty_one() {
         wn_buffer_free(ptr::null_mut());
     }
     free(&[client, server]);
+}
+
+#[test]
+fn a_callback_may_free_the_handle_whose_operation_it_answers() {
+    struct Freeing {
+        stream: Handle,
+        answered: mpsc::Sender<u32>,
+    }
+    unsafe extern "C" fn free_inside(context: *mut c_void, result: *const WnResult) {
+        let freeing = unsafe { Box::from_raw(context as *mut Freeing) };
+        let got = unsafe { take(*result) };
+        unsafe { wn_stream_free(freeing.stream) };
+        freeing.answered.send(got.status).unwrap();
+    }
+    let (client, server) = pair();
+    let (answered, answer) = mpsc::channel();
+    let context = Box::into_raw(Box::new(Freeing {
+        stream: server,
+        answered,
+    }));
+    let mut out = MaybeUninit::<WnResult>::uninit();
+    let status = unsafe {
+        wn_stream_read(
+            server,
+            8,
+            out.as_mut_ptr(),
+            context.cast(),
+            Some(free_inside),
+        )
+    };
+    assert_eq!(status, PENDING);
+    write(client, b"go").wait().ok();
+    assert_eq!(answer.recv_timeout(Duration::from_secs(10)).unwrap(), OK);
+    assert_eq!(
+        read(client, 8).wait().status,
+        END,
+        "the stream freed inside its callback is closed"
+    );
+    free(&[client]);
+}
+
+#[test]
+fn the_runtime_answers_a_ping_through_the_callback_only() {
+    let ping = start(|out, cx, cb| unsafe { wn_runtime_ping(out, cx, cb) });
+    assert!(ping.pending(), "never in place");
+    ping.wait().ok();
+    probe(|out, cx, cb| unsafe { wn_runtime_ping(out, cx, cb) })
+        .expect("no probe")
+        .error(E_INVALID);
 }

@@ -3,13 +3,15 @@
  *
  * Threading: every function may be called from any thread. The library runs one multi-threaded
  * runtime per process, created on first use. Callbacks run on one of its threads and must not
- * block. No panic crosses this boundary: a panic inside an operation ends it with WN_ERROR.
+ * block. A callback may call any function of the library, the wn_*_free of the handle whose
+ * operation it answers included. No panic crosses this boundary: a panic inside an operation
+ * ends it with WN_ERROR.
  *
  * Handles are owned by the caller and released with their wn_*_free, which never waits and is safe
  * while operations on the handle are pending: those end with WN_CANCELLED. No call may use a
  * handle while it is being freed or afterwards. Every handle also has a wn_*_abort, which ends
- * what the handle stands for at once (its pending operations with WN_CANCELLED, later ones with
- * WN_CANCELLED or WN_ERROR) and, unlike free, may race any other call on the handle.
+ * what the handle stands for at once (its pending operations and later ones with WN_ERROR,
+ * WN_E_STATE) and, unlike free, may race any other call on the handle.
  *
  * Asynchronous operations take a result to fill, a context and a callback:
  *
@@ -24,6 +26,10 @@
  * what reads or waits (read, receive, accept, head, opened, closed) takes WN_IN, what writes
  * (write, send, finish, close, stop_accepting) takes WN_OUT. A second operation for an occupied
  * slot ends with WN_ERROR and WN_E_BUSY. wn_cancel ends the operation pending in one slot.
+ *
+ * WN_CANCELLED answers only wn_cancel, or an operation whose handle was freed under it. An
+ * operation ended by its handle's abort, or made after the abort or after the handle failed
+ * (a connect or handshake that did not succeed), is WN_ERROR, WN_E_STATE.
  *
  * A delivered result (returned or passed to a callback) owns its handle, when it names one, and
  * its buffer, always: the receiver releases the buffer exactly once with wn_buffer_free, an empty
@@ -125,6 +131,11 @@ typedef struct wn_result {
 } wn_result;
 
 typedef void (*wn_callback)(void *context, const wn_result *result);
+
+/* A liveness probe: completes with WN_OK on a runtime thread once the runtime has run it.
+ * It never answers in place and a NULL callback is WN_ERROR, WN_E_INVALID; a runtime that
+ * is stuck never answers. */
+wn_status wn_runtime_ping(wn_result *out, void *context, wn_callback callback);
 
 typedef enum wn_slot {
   WN_IN = 0,
@@ -315,7 +326,9 @@ wn_status wn_websocket_send(wn_websocket *websocket, wn_message_kind kind, const
  * send made after it is WN_E_STATE. While it waits, a message that arrives goes to a
  * pending wn_websocket_receive and is dropped otherwise; the peer's close frame is kept,
  * so a wn_websocket_receive made after the close completed still answers WN_END with its
- * code. */
+ * code. wn_cancel(websocket, WN_OUT) ends every wait pending in the slot, a pending
+ * wn_websocket_close's included: the close itself goes on (its frame stays queued or sent, the
+ * transport closes when the peer's frame arrives or close_timeout_ms passes). */
 wn_status wn_websocket_close(wn_websocket *websocket, uint16_t code, const uint8_t *reason, size_t reason_len, wn_result *out, void *context, wn_callback callback);
 
 /* Closes the transport without a close frame. */
@@ -344,7 +357,9 @@ typedef struct wn_server_callbacks {
    * (the callee's too) is a string list: the method, the target as sent (origin form, or absolute
    * form), the version ("HTTP/1.1", "HTTP/2.0"), then the header list; over HTTP/2 the authority
    * is given as a host header when the request has none. `has_body` is false for a request with
-   * no body at all. What is returned becomes the request's context, passed to on_cancelled. */
+   * no body at all. What is returned becomes the request's context, passed to on_cancelled.
+   * The request may be answered and freed, from any thread, before on_request returns;
+   * on_cancelled is then not called for it. */
   void *(*on_request)(void *context, wn_request *request, uint64_t connection, wn_buffer head, bool has_body);
   /* The peer went away (or the server closed the connection) before the response was complete:
    * called at most once per request, never after wn_request_free returned, and wn_request_free
@@ -355,8 +370,9 @@ typedef struct wn_server_callbacks {
 } wn_server_callbacks;
 
 typedef struct wn_server_config {
-  /* Where to listen, exactly one of: `host` and `port` (an IP literal; port 0 takes a free one),
-   * `unix_path` (the path must not exist), or `listening_socket`, a descriptor already bound and
+  /* Where to listen, exactly one of: `host` and `port` (an IP literal, or a name, resolved
+   * inside the call by a blocking lookup and bound at its first address; port 0 takes a free
+   * one), `unix_path` (the path must not exist), or `listening_socket`, a descriptor already bound and
    * listening that the server owns from here (-1 for none). */
   const uint8_t *host;
   size_t host_len;

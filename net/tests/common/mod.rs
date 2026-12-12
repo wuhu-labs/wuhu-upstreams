@@ -113,6 +113,7 @@ unsafe extern "C" {
     pub fn wn_abi() -> u32;
     pub fn wn_buffer_free(buffer: *mut WnBuffer);
     pub fn wn_cancel(handle: Handle, slot: u32);
+    pub fn wn_runtime_ping(out: *mut WnResult, cx: *mut c_void, cb: Option<Callback>) -> u32;
 
     pub fn wn_trust_new(kind: u32, pem: *const u8, pem_len: usize, out: *mut WnResult) -> u32;
     pub fn wn_trust_free(trust: Handle);
@@ -438,6 +439,556 @@ pub fn socket_path(name: &str) -> PathBuf {
     ));
     let _ = std::fs::remove_file(&path);
     path
+}
+
+// ---- Servers ------------------------------------------------------------------------------
+
+pub const ACCEPTED: u32 = 1;
+pub const CONNECTION_ERROR: u32 = 2;
+pub const CONNECTION_CLOSED: u32 = 3;
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct ServerCallbacks {
+    pub context: *mut c_void,
+    pub on_request:
+        Option<unsafe extern "C" fn(*mut c_void, Handle, u64, WnBuffer, bool) -> *mut c_void>,
+    pub on_cancelled: Option<unsafe extern "C" fn(*mut c_void)>,
+    pub on_event: Option<unsafe extern "C" fn(*mut c_void, u32, u64, *const u8, usize)>,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct ServerConfig {
+    pub host: *const u8,
+    pub host_len: usize,
+    pub port: u16,
+    pub unix_path: *const u8,
+    pub unix_path_len: usize,
+    pub listening_socket: c_int,
+    pub reuse_port: bool,
+    pub tls: *const u8,
+    pub tls_len: usize,
+    pub max_head_bytes: u32,
+    pub max_headers: u32,
+    pub max_body_bytes: u64,
+    pub keep_alive_idle_timeout_ms: u32,
+    pub read_inactivity_timeout_ms: u32,
+    pub callbacks: ServerCallbacks,
+}
+
+impl ServerConfig {
+    /// A server on a free port of 127.0.0.1, without limits or callbacks yet.
+    pub fn local() -> Self {
+        ServerConfig {
+            host: b"127.0.0.1".as_ptr(),
+            host_len: 9,
+            port: 0,
+            unix_path: ptr::null(),
+            unix_path_len: 0,
+            listening_socket: -1,
+            reuse_port: false,
+            tls: ptr::null(),
+            tls_len: 0,
+            max_head_bytes: 0,
+            max_headers: 0,
+            max_body_bytes: 0,
+            keep_alive_idle_timeout_ms: 0,
+            read_inactivity_timeout_ms: 0,
+            callbacks: ServerCallbacks {
+                context: ptr::null_mut(),
+                on_request: None,
+                on_cancelled: None,
+                on_event: None,
+            },
+        }
+    }
+
+    pub fn tls(mut self, identities: &'static [u8]) -> Self {
+        self.tls = identities.as_ptr();
+        self.tls_len = identities.len();
+        self
+    }
+}
+
+unsafe extern "C" {
+    pub fn wn_server_bind(config: *const ServerConfig, out: *mut WnResult) -> u32;
+    pub fn wn_server_set_tls(
+        server: Handle,
+        tls: *const u8,
+        tls_len: usize,
+        out: *mut WnResult,
+    ) -> u32;
+    pub fn wn_server_stop_accepting(
+        s: Handle,
+        out: *mut WnResult,
+        cx: *mut c_void,
+        cb: Option<Callback>,
+    ) -> u32;
+    pub fn wn_server_drain(server: Handle);
+    pub fn wn_server_close_connections(server: Handle);
+    pub fn wn_server_closed(
+        s: Handle,
+        out: *mut WnResult,
+        cx: *mut c_void,
+        cb: Option<Callback>,
+    ) -> u32;
+    pub fn wn_server_connections(server: Handle) -> u64;
+    pub fn wn_server_free(server: Handle);
+
+    pub fn wn_request_read(
+        r: Handle,
+        out: *mut WnResult,
+        cx: *mut c_void,
+        cb: Option<Callback>,
+    ) -> u32;
+    pub fn wn_request_respond(
+        r: Handle,
+        status: u16,
+        head: *const u8,
+        head_len: usize,
+        body: *const u8,
+        body_len: usize,
+        out: *mut WnResult,
+    ) -> u32;
+    pub fn wn_request_respond_stream(
+        r: Handle,
+        status: u16,
+        head: *const u8,
+        head_len: usize,
+        body_length: i64,
+        out: *mut WnResult,
+    ) -> u32;
+    pub fn wn_request_write(
+        r: Handle,
+        bytes: *const u8,
+        len: usize,
+        out: *mut WnResult,
+        cx: *mut c_void,
+        cb: Option<Callback>,
+    ) -> u32;
+    pub fn wn_request_finish(request: Handle);
+    pub fn wn_request_abort(request: Handle);
+    pub fn wn_request_free(request: Handle);
+}
+
+/// A request as `on_request` handed it over.
+#[derive(Debug, Clone)]
+pub struct Arrived {
+    pub request: Handle,
+    pub connection: u64,
+    /// The method, the target, the version, then the header list.
+    pub head: Vec<String>,
+    pub has_body: bool,
+    /// The number `on_request` returned as the request's context, which `on_cancelled` names.
+    pub number: usize,
+}
+
+impl Arrived {
+    pub fn header(&self, name: &str) -> Option<&str> {
+        self.head[3..]
+            .chunks(2)
+            .find(|pair| pair[0].eq_ignore_ascii_case(name))
+            .map(|pair| pair[1].as_str())
+    }
+
+    /// Answers with a whole response.
+    pub fn respond(&self, status: u16, headers: &[&str], body: &[u8]) -> Got {
+        let mut head = vec![""];
+        head.extend(headers);
+        let head = list(&head);
+        now(|out| unsafe {
+            wn_request_respond(
+                self.request,
+                status,
+                head.as_ptr(),
+                head.len(),
+                body.as_ptr(),
+                body.len(),
+                out,
+            )
+        })
+    }
+
+    pub fn respond_stream(&self, status: u16, headers: &[&str], length: i64) -> Got {
+        let mut head = vec![""];
+        head.extend(headers);
+        let head = list(&head);
+        now(|out| unsafe {
+            wn_request_respond_stream(self.request, status, head.as_ptr(), head.len(), length, out)
+        })
+    }
+
+    pub fn write(&self, bytes: &[u8]) -> Op {
+        start(|out, cx, cb| unsafe {
+            wn_request_write(self.request, bytes.as_ptr(), bytes.len(), out, cx, cb)
+        })
+    }
+
+    pub fn read(&self) -> Op {
+        start(|out, cx, cb| unsafe { wn_request_read(self.request, out, cx, cb) })
+    }
+
+    /// The whole request body.
+    #[track_caller]
+    pub fn body(&self) -> Vec<u8> {
+        let mut body = Vec::new();
+        loop {
+            let chunk = self.read().wait();
+            match chunk.status {
+                OK => {
+                    assert!(!chunk.bytes.is_empty(), "WN_OK carries bytes");
+                    body.extend(chunk.bytes)
+                }
+                END => return body,
+                _ => panic!("{}", chunk.describe()),
+            }
+        }
+    }
+
+    pub fn finish(&self) {
+        unsafe { wn_request_finish(self.request) }
+    }
+
+    pub fn free(&self) {
+        unsafe { wn_request_free(self.request) }
+    }
+}
+
+/// What a test server's callbacks recorded.
+#[derive(Default)]
+pub struct Recorded {
+    requests: Mutex<(Vec<Arrived>, usize)>,
+    cancelled: Mutex<Vec<usize>>,
+    events: Mutex<Vec<(u32, u64, Vec<String>)>>,
+    changed: Condvar,
+}
+
+unsafe extern "C" fn on_request(
+    context: *mut c_void,
+    request: Handle,
+    connection: u64,
+    mut head: WnBuffer,
+    has_body: bool,
+) -> *mut c_void {
+    let recorded = unsafe { &*(context as *const Recorded) };
+    let strings = strings(unsafe { std::slice::from_raw_parts(head.bytes, head.len) });
+    unsafe { wn_buffer_free(&mut head) };
+    let mut requests = recorded.requests.lock().unwrap();
+    requests.1 += 1;
+    let number = requests.1;
+    requests.0.push(Arrived {
+        request,
+        connection,
+        head: strings,
+        has_body,
+        number,
+    });
+    recorded.changed.notify_all();
+    // What `on_cancelled` is handed back; never released, as a cancellation may come at any time.
+    let recorded = unsafe {
+        Arc::increment_strong_count(context as *const Recorded);
+        Arc::from_raw(context as *const Recorded)
+    };
+    Box::into_raw(Box::new((recorded, number))) as *mut c_void
+}
+
+unsafe extern "C" fn on_cancelled(request_context: *mut c_void) {
+    let (recorded, number) = unsafe { &*(request_context as *const (Arc<Recorded>, usize)) };
+    recorded.cancelled.lock().unwrap().push(*number);
+    recorded.changed.notify_all();
+}
+
+unsafe extern "C" fn on_event(
+    context: *mut c_void,
+    kind: u32,
+    connection: u64,
+    text: *const u8,
+    len: usize,
+) {
+    let recorded = unsafe { &*(context as *const Recorded) };
+    let text = if len == 0 {
+        Vec::new()
+    } else {
+        strings(unsafe { std::slice::from_raw_parts(text, len) })
+    };
+    recorded
+        .events
+        .lock()
+        .unwrap()
+        .push((kind, connection, text));
+    recorded.changed.notify_all();
+}
+
+/// A server whose callbacks record what happens.
+pub struct TestServer {
+    pub server: Handle,
+    pub address: String,
+    pub port: u16,
+    pub recorded: Arc<Recorded>,
+}
+
+/// Binds a server with recording callbacks.
+#[track_caller]
+pub fn serve(mut config: ServerConfig) -> TestServer {
+    let recorded = Arc::new(Recorded::default());
+    config.callbacks = ServerCallbacks {
+        // Leaked on purpose: callbacks may run for as long as the process lives.
+        context: Arc::into_raw(recorded.clone()) as *mut c_void,
+        on_request: Some(on_request),
+        on_cancelled: Some(on_cancelled),
+        on_event: Some(on_event),
+    };
+    let bound = now(|out| unsafe { wn_server_bind(&config, out) }).ok();
+    let address = bound.text();
+    let port = if address.starts_with("unix:") {
+        0
+    } else {
+        port_of(&address)
+    };
+    TestServer {
+        server: bound.handle,
+        address,
+        port,
+        recorded,
+    }
+}
+
+impl TestServer {
+    fn wait<T>(&self, what: &str, mut ready: impl FnMut() -> Option<T>) -> T {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        // Any of the three records may be the one waited for, so the wait polls: the condition
+        // variable only shortens it.
+        let mut guard = self.recorded.cancelled.lock().unwrap();
+        loop {
+            drop(guard);
+            if let Some(value) = ready() {
+                return value;
+            }
+            assert!(Instant::now() < deadline, "{what} never happened");
+            guard = self.recorded.cancelled.lock().unwrap();
+            guard = self
+                .recorded
+                .changed
+                .wait_timeout(guard, Duration::from_millis(5))
+                .unwrap()
+                .0;
+        }
+    }
+
+    /// The next request `on_request` handed over.
+    #[track_caller]
+    pub fn request(&self) -> Arrived {
+        self.wait("a request", || {
+            let mut requests = self.recorded.requests.lock().unwrap();
+            (!requests.0.is_empty()).then(|| requests.0.remove(0))
+        })
+    }
+
+    /// Whether no request is waiting to be taken.
+    pub fn no_request(&self) -> bool {
+        self.recorded.requests.lock().unwrap().0.is_empty()
+    }
+
+    /// Waits until `on_cancelled` ran for the request numbered `number`.
+    #[track_caller]
+    pub fn cancelled(&self, number: usize) {
+        self.wait("on_cancelled", || {
+            self.recorded
+                .cancelled
+                .lock()
+                .unwrap()
+                .contains(&number)
+                .then_some(())
+        })
+    }
+
+    /// How many times `on_cancelled` ran for the request numbered `number`.
+    pub fn cancellations(&self, number: usize) -> usize {
+        self.recorded
+            .cancelled
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|n| **n == number)
+            .count()
+    }
+
+    /// Waits for an event of `kind` and takes it out of the record.
+    #[track_caller]
+    pub fn event(&self, kind: u32) -> (u64, Vec<String>) {
+        self.wait("the event", || {
+            let mut events = self.recorded.events.lock().unwrap();
+            let at = events.iter().position(|event| event.0 == kind)?;
+            let (_, connection, text) = events.remove(at);
+            Some((connection, text))
+        })
+    }
+
+    /// The kinds of the events recorded for `connection`, in order.
+    pub fn events_of(&self, connection: u64) -> Vec<u32> {
+        self.recorded
+            .events
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|e| e.1 == connection)
+            .map(|e| e.0)
+            .collect()
+    }
+
+    pub fn connections(&self) -> u64 {
+        unsafe { wn_server_connections(self.server) }
+    }
+
+    pub fn free(&self) {
+        unsafe { wn_server_free(self.server) }
+    }
+}
+
+/// A plain HTTP/1.1 client on a blocking socket, for what the wire shows.
+pub struct Wire<S = std::net::TcpStream> {
+    pub stream: S,
+    buffered: Vec<u8>,
+}
+
+/// One response as it came over the wire.
+#[derive(Debug)]
+pub struct WireResponse {
+    pub status_line: String,
+    pub headers: Vec<(String, String)>,
+    pub body: Vec<u8>,
+}
+
+impl WireResponse {
+    pub fn header(&self, name: &str) -> Option<&str> {
+        self.headers
+            .iter()
+            .find(|(n, _)| n.eq_ignore_ascii_case(name))
+            .map(|(_, v)| v.as_str())
+    }
+
+    pub fn status(&self) -> u16 {
+        self.status_line.split(' ').nth(1).unwrap().parse().unwrap()
+    }
+}
+
+impl Wire {
+    #[track_caller]
+    pub fn connect(port: u16) -> Self {
+        let stream = std::net::TcpStream::connect(("127.0.0.1", port)).expect("the server accepts");
+        stream
+            .set_read_timeout(Some(Duration::from_secs(10)))
+            .unwrap();
+        Wire::over(stream)
+    }
+}
+
+impl<S: std::io::Read + std::io::Write> Wire<S> {
+    pub fn over(stream: S) -> Self {
+        Wire {
+            stream,
+            buffered: Vec::new(),
+        }
+    }
+
+    #[track_caller]
+    pub fn send(&mut self, bytes: impl AsRef<[u8]>) {
+        self.stream
+            .write_all(bytes.as_ref())
+            .expect("the socket takes the request");
+        self.stream.flush().unwrap();
+    }
+
+    /// Reads more; false at the end of the stream (or its reset).
+    fn fill(&mut self) -> bool {
+        let mut chunk = [0u8; 16384];
+        match self.stream.read(&mut chunk) {
+            Ok(0) => false,
+            Ok(read) => {
+                self.buffered.extend(&chunk[..read]);
+                true
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                panic!("the server sent nothing for 10 s")
+            }
+            Err(_) => false,
+        }
+    }
+
+    fn line(&mut self) -> Option<String> {
+        loop {
+            if let Some(at) = self.buffered.windows(2).position(|w| w == b"\r\n") {
+                let line = String::from_utf8_lossy(&self.buffered[..at]).into_owned();
+                self.buffered.drain(..at + 2);
+                return Some(line);
+            }
+            if !self.fill() {
+                return None;
+            }
+        }
+    }
+
+    fn exactly(&mut self, count: usize) -> Option<Vec<u8>> {
+        while self.buffered.len() < count {
+            if !self.fill() {
+                return None;
+            }
+        }
+        Some(self.buffered.drain(..count).collect())
+    }
+
+    /// The next response's status line and headers; `None` when the connection ended first.
+    pub fn head(&mut self) -> Option<WireResponse> {
+        let status_line = self.line()?;
+        let mut headers = Vec::new();
+        loop {
+            let line = self.line()?;
+            if line.is_empty() {
+                break;
+            }
+            let (name, value) = line.split_once(':').expect("a header line");
+            headers.push((name.to_owned(), value.trim().to_owned()));
+        }
+        Some(WireResponse {
+            status_line,
+            headers,
+            body: Vec::new(),
+        })
+    }
+
+    /// One chunk of a chunked body: empty at its end, `None` when the connection ended first.
+    pub fn chunk(&mut self) -> Option<Vec<u8>> {
+        let size = usize::from_str_radix(self.line()?.trim(), 16).expect("a chunk size");
+        let chunk = self.exactly(size)?;
+        self.line()?;
+        Some(chunk)
+    }
+
+    /// The next response, whole; `None` when the connection ended before its end.
+    pub fn response(&mut self) -> Option<WireResponse> {
+        let mut response = self.head()?;
+        if response
+            .header("transfer-encoding")
+            .is_some_and(|coding| coding.contains("chunked"))
+        {
+            loop {
+                let chunk = self.chunk()?;
+                if chunk.is_empty() {
+                    break;
+                }
+                response.body.extend(chunk);
+            }
+        } else if let Some(length) = response.header("content-length") {
+            response.body = self.exactly(length.parse().unwrap())?;
+        }
+        Some(response)
+    }
+
+    /// Whether the connection ended with nothing more to read.
+    pub fn ended(&mut self) -> bool {
+        self.buffered.is_empty() && !self.fill()
+    }
 }
 
 // ---- Streams ------------------------------------------------------------------------------

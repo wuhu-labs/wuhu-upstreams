@@ -1,8 +1,11 @@
 //! Wuhu's C ABI over hyper, rustls and tungstenite: the whole contract is `include/wuhu_net.h`.
 
 mod connect;
+mod http;
 mod io;
 mod op;
+mod pipe;
+mod server;
 mod stream;
 mod stub;
 mod text;

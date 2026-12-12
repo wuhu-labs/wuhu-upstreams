@@ -90,11 +90,8 @@ fn a_refused_connection_is_a_connect_error_with_its_errno() {
         refused.value,
         "opened answers again"
     );
-    assert_eq!(
-        read(stream, 1).wait().status,
-        CANCELLED,
-        "a stream that never opened reads nothing"
-    );
+    read(stream, 1).wait().error(E_STATE);
+    write(stream, b"x").wait().error(E_STATE);
     unsafe { wn_stream_free(stream) };
 }
 
@@ -232,12 +229,8 @@ fn an_aborted_listener_cancels_its_accept_and_closes_its_port() {
     let (listener, port) = tcp_listener();
     let accepting = accept(listener);
     unsafe { wn_listener_abort(listener) };
-    assert_eq!(accepting.wait().status, CANCELLED);
-    assert_eq!(
-        accept(listener).wait().status,
-        CANCELLED,
-        "later accepts are cancelled too"
-    );
+    accepting.wait().error(E_STATE);
+    accept(listener).wait().error(E_STATE);
     let stream = connecting(&ConnectOptions::tcp(b"127.0.0.1", port));
     opened(stream).error(E_CONNECT);
     unsafe {
@@ -432,11 +425,30 @@ fn udp_sends_and_receives_datagrams_truncated_to_what_was_asked() {
 
     let receiving = start(|out, cx, cb| unsafe { wn_udp_receive(udp, 64, out, cx, cb) });
     unsafe { wn_udp_abort(udp) };
-    assert_eq!(receiving.wait().status, CANCELLED);
-    assert_eq!(
-        call(|out, cx, cb| unsafe { wn_udp_send(udp, b"x".as_ptr(), 1, out, cx, cb) }).status,
-        CANCELLED
-    );
+    receiving.wait().error(E_STATE);
+    call(|out, cx, cb| unsafe { wn_udp_send(udp, b"x".as_ptr(), 1, out, cx, cb) }).error(E_STATE);
     unsafe { wn_udp_free(udp) };
     now(|out| unsafe { wn_udp_connect(b"localhost".as_ptr(), 9, 1, out) }).error(E_INVALID);
+}
+
+#[test]
+fn a_listener_binds_a_name_at_its_first_address() {
+    let (listener, address) = listener(ListenOptions::tcp("localhost", 0));
+    let port = port_of(&address);
+    assert!(
+        address == format!("127.0.0.1:{port}") || address == format!("[::1]:{port}"),
+        "{address}"
+    );
+    let accepting = accept(listener);
+    let host = address.rsplit_once(':').unwrap().0;
+    let stream = connecting(&ConnectOptions::tcp(host.as_bytes(), port));
+    opened(stream).ok();
+    let accepted = accepting.wait().ok().handle;
+    now(|out| unsafe { wn_listener_bind(&ListenOptions::tcp("nothing.invalid", 0), out) })
+        .error(E_RESOLVE);
+    unsafe {
+        wn_stream_free(stream);
+        wn_stream_free(accepted);
+        wn_listener_free(listener);
+    }
 }

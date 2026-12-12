@@ -38,15 +38,19 @@ unsafe impl Handle for Udp {
 }
 
 impl Udp {
-    fn abort(&self) {
-        self.head.abort();
+    fn end(&self, freed: bool) {
+        if freed {
+            self.head.free()
+        } else {
+            self.head.abort()
+        }
         lock(&self.socket).take();
     }
 
     fn poll_send(&self, bytes: &[u8], cx: &mut Context<'_>) -> Poll<Outcome> {
         let socket = lock(&self.socket);
         let Some(socket) = &*socket else {
-            return Poll::Ready(Outcome::cancelled());
+            return Poll::Ready(Outcome::state("the socket is closed"));
         };
         match socket.poll_send(cx, bytes) {
             Poll::Pending => Poll::Pending,
@@ -58,7 +62,7 @@ impl Udp {
     fn poll_receive(&self, max: usize, cx: &mut Context<'_>) -> Poll<Outcome> {
         let socket = lock(&self.socket);
         let Some(socket) = &*socket else {
-            return Poll::Ready(Outcome::cancelled());
+            return Poll::Ready(Outcome::state("the socket is closed"));
         };
         let mut buffer = lock(&self.buffer);
         let limit = max.min(DATAGRAM);
@@ -175,12 +179,12 @@ pub unsafe extern "C" fn wn_udp_receive(
 /// As the header says.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn wn_udp_abort(udp: *const Udp) {
-    guard((), || unsafe { &*udp }.abort())
+    guard((), || unsafe { &*udp }.end(false))
 }
 
 /// # Safety
 /// As the header says.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn wn_udp_free(udp: *const Udp) {
-    guard((), || unsafe { release(udp) }.abort())
+    guard((), || unsafe { release(udp) }.end(true))
 }

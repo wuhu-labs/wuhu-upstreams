@@ -89,8 +89,13 @@ impl Stream {
         Self::new(Socket::Open(io), Opening::Done(Ok(info)))
     }
 
-    fn abort(&self) {
-        self.head.abort();
+    /// Ends the stream: its abort, or (`freed`) its free.
+    fn end(&self, freed: bool) {
+        if freed {
+            self.head.free()
+        } else {
+            self.head.abort()
+        }
         if let Some(connecting) = lock(&self.connecting).take() {
             connecting.abort();
         }
@@ -102,7 +107,7 @@ impl Stream {
         match &mut *lock(&self.socket) {
             Socket::Open(io) => body(io),
             Socket::Connecting => Poll::Ready(Outcome::state("the stream is not open yet")),
-            Socket::Closed => Poll::Ready(Outcome::cancelled()),
+            Socket::Closed => Poll::Ready(Outcome::state("the stream is closed")),
         }
     }
 
@@ -113,7 +118,7 @@ impl Stream {
                 Poll::Pending => return Poll::Pending,
                 Poll::Ready(Ok(result)) => result,
                 // The connecting task went without an answer: the stream was aborted.
-                Poll::Ready(Err(_)) => return Poll::Ready(Outcome::cancelled()),
+                Poll::Ready(Err(_)) => return Poll::Ready(Outcome::state("the stream is closed")),
             };
             *opening = Opening::Done(result);
         }
@@ -408,14 +413,14 @@ pub unsafe extern "C" fn wn_stream_finish(
 /// As the header says.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn wn_stream_abort(stream: *const Stream) {
-    crate::op::guard((), || unsafe { &*stream }.abort())
+    crate::op::guard((), || unsafe { &*stream }.end(false))
 }
 
 /// # Safety
 /// As the header says.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn wn_stream_free(stream: *const Stream) {
-    crate::op::guard((), || unsafe { release(stream) }.abort())
+    crate::op::guard((), || unsafe { release(stream) }.end(true))
 }
 
 #[repr(C)]
@@ -433,15 +438,19 @@ unsafe impl Handle for Listener {
 }
 
 impl Listener {
-    fn abort(&self) {
-        self.head.abort();
+    fn end(&self, freed: bool) {
+        if freed {
+            self.head.free()
+        } else {
+            self.head.abort()
+        }
         lock(&self.socket).take();
     }
 
     fn poll_accept(&self, cx: &mut Context<'_>) -> Poll<Outcome> {
         let socket = lock(&self.socket);
         let Some(listening) = &*socket else {
-            return Poll::Ready(Outcome::cancelled());
+            return Poll::Ready(Outcome::state("the listener is closed"));
         };
         let transport = match listening.poll_accept(cx) {
             Poll::Pending => return Poll::Pending,
@@ -530,12 +539,12 @@ pub unsafe extern "C" fn wn_listener_accept(
 /// As the header says.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn wn_listener_abort(listener: *const Listener) {
-    crate::op::guard((), || unsafe { &*listener }.abort())
+    crate::op::guard((), || unsafe { &*listener }.end(false))
 }
 
 /// # Safety
 /// As the header says.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn wn_listener_free(listener: *const Listener) {
-    crate::op::guard((), || unsafe { release(listener) }.abort())
+    crate::op::guard((), || unsafe { release(listener) }.end(true))
 }

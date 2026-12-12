@@ -7,6 +7,8 @@ edition = "2024"
 arc-swap = "1.9.5"
 bytes = "1.12.2"
 futures-util = { version = "0.3.34", default-features = false, features = ["std", "sink"] }
+# Named only to read its errors out of hyper's.
+h2 = "0.4.21"
 http = "1.5.0"
 http-body = "1.1.0"
 http-body-util = "0.1.5"

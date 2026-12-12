@@ -61,7 +61,7 @@ const _: () = assert!(
 );
 
 impl wn_buffer {
-    fn new(bytes: Bytes) -> Self {
+    pub fn new(bytes: Bytes) -> Self {
         wn_buffer {
             bytes: bytes.as_ptr(),
             len: bytes.len(),
@@ -265,6 +265,27 @@ pub fn runtime() -> Result<&'static Runtime, Outcome> {
     }
 }
 
+/// # Safety
+/// As the header says.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn wn_runtime_ping(
+    out: *mut wn_result,
+    context: *mut c_void,
+    callback: wn_callback,
+) -> wn_status {
+    let Some(callback) = callback else {
+        return unsafe { Outcome::invalid("wn_runtime_ping needs a callback").fill(out) };
+    };
+    match runtime() {
+        Ok(runtime) => {
+            let reply = Reply::new(callback, context);
+            runtime.spawn(async move { reply.send(Outcome::ok()) });
+            WN_PENDING
+        }
+        Err(e) => unsafe { e.fill(out) },
+    }
+}
+
 /// Runs a synchronous entry point, turning a panic into `fallback`.
 pub fn guard<T>(fallback: T, body: impl FnOnce() -> T) -> T {
     catch_unwind(AssertUnwindSafe(body)).unwrap_or(fallback)
@@ -301,8 +322,10 @@ enum SlotState {
     Idle,
     /// An operation is pending; its task once that is spawned.
     Busy(Option<AbortHandle>),
-    /// Aborted or freed: every later operation is cancelled.
-    Gone,
+    /// The handle was aborted: what was pending and every later operation is `WN_E_STATE`.
+    Aborted,
+    /// The handle was freed: what was pending under it is `WN_CANCELLED`.
+    Freed,
 }
 
 /// The two slots of a handle. Every handle struct is `#[repr(C)]` with this as its first field,
@@ -340,15 +363,33 @@ impl Head {
         }
     }
 
-    /// Ends both slots' pending operations with `WN_CANCELLED` and cancels every later one.
+    /// Ends both slots' pending operations, and every later one, with `WN_E_STATE`.
     pub fn abort(&self) {
+        self.end(false);
+    }
+
+    /// Ends both slots' pending operations with `WN_CANCELLED`: the handle's free.
+    pub fn free(&self) {
+        self.end(true);
+    }
+
+    fn end(&self, freed: bool) {
         for slot in [WN_IN, WN_OUT] {
-            let state = std::mem::replace(&mut *lock(&self.slots[slot]), SlotState::Gone);
-            if let SlotState::Busy(Some(task)) = state {
+            let mut state = lock(&self.slots[slot]);
+            let ended = if freed {
+                SlotState::Freed
+            } else {
+                SlotState::Aborted
+            };
+            if let SlotState::Busy(Some(task)) = std::mem::replace(&mut *state, ended) {
                 task.abort();
             }
         }
     }
+}
+
+fn aborted() -> Outcome {
+    Outcome::state("the handle was aborted")
 }
 
 /// A handle struct.
@@ -399,34 +440,42 @@ pub unsafe extern "C" fn wn_cancel(handle: *mut c_void, slot: u32) {
     guard((), || head.cancel(slot as usize))
 }
 
-/// A pending operation's hold on its slot and the reply it owes: dropped unanswered (the task
-/// was aborted) the slot is free again before the callback hears `WN_CANCELLED`, since the
-/// callback may start the next operation.
+/// A pending operation's hold on its slot and the reply it owes, sent when this is dropped:
+/// by the task at its end, or with the task when a cancel, an abort or a free drops it. The
+/// slot is free and this reference to the handle is gone before the callback runs, which may
+/// start the next operation or free the handle.
 struct Pending<H: Handle> {
-    owner: Arc<H>,
+    owner: Option<Arc<H>>,
     slot: usize,
     reply: Option<Reply>,
-}
-
-impl<H: Handle> Pending<H> {
-    fn answer(mut self, outcome: Outcome) {
-        let reply = self.reply.take();
-        drop(self);
-        if let Some(reply) = reply {
-            reply.send(outcome);
-        }
-    }
+    /// What the operation came to, when its task ran to its end.
+    outcome: Option<Outcome>,
 }
 
 impl<H: Handle> Drop for Pending<H> {
     fn drop(&mut self) {
-        {
-            let mut state = lock(&self.owner.head().slots[self.slot]);
-            if matches!(*state, SlotState::Busy(_)) {
-                *state = SlotState::Idle;
+        let outcome = self.outcome.take();
+        let outcome = match self.owner.take() {
+            Some(owner) => {
+                let mut state = lock(&owner.head().slots[self.slot]);
+                match &*state {
+                    SlotState::Aborted => outcome.unwrap_or_else(aborted),
+                    SlotState::Freed => match outcome {
+                        // What the operation won before the free is still the caller's.
+                        Some(outcome) if outcome.status != WN_ERROR => outcome,
+                        _ => Outcome::cancelled(),
+                    },
+                    SlotState::Idle | SlotState::Busy(_) => {
+                        *state = SlotState::Idle;
+                        outcome.unwrap_or_else(Outcome::cancelled)
+                    }
+                }
             }
+            None => outcome.unwrap_or_else(Outcome::cancelled),
+        };
+        if let Some(reply) = self.reply.take() {
+            reply.send(outcome);
         }
-        self.reply.take();
     }
 }
 
@@ -467,7 +516,11 @@ where
             let busy = Outcome::error(WN_E_BUSY, 0, "an operation is pending in this slot");
             return unsafe { busy.fill(out) };
         }
-        SlotState::Gone => {
+        SlotState::Aborted => {
+            drop(guard);
+            return unsafe { aborted().fill(out) };
+        }
+        SlotState::Freed => {
             drop(guard);
             return unsafe { Outcome::cancelled().fill(out) };
         }
@@ -490,10 +543,11 @@ where
             return unsafe { panicked().fill(out) };
         }
     };
-    let pending = Pending {
-        owner: owner.clone(),
+    let mut pending = Pending {
+        owner: Some(owner.clone()),
         slot,
         reply: Some(Reply::new(callback, context)),
+        outcome: None,
     };
     // The slot is busy before the task can free it: the lock is held across the spawn.
     *guard = SlotState::Busy(None);
@@ -502,7 +556,9 @@ where
             .catch_unwind()
             .await;
         drop(poll);
-        pending.answer(outcome.unwrap_or_else(|_| panicked()));
+        pending.outcome = Some(outcome.unwrap_or_else(|_| panicked()));
+        // Its drop replies, here as when the task is dropped at the await above.
+        drop(pending);
     });
     *guard = SlotState::Busy(Some(task.abort_handle()));
     WN_PENDING
