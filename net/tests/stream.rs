@@ -502,11 +502,18 @@ fn a_stream_adopts_a_socket_its_caller_connected() {
     }
 }
 
-/// Whether the other end of `theirs` was closed: a read ends at once.
-fn closed_by_its_owner(mut theirs: std::os::unix::net::UnixStream) -> bool {
+/// A pair of connected sockets: the descriptor to hand over, and the other end with a bound
+/// on its reads (set now: macOS refuses the option on a socket whose peer left).
+fn handed_over() -> (std::os::fd::RawFd, std::os::unix::net::UnixStream) {
+    let (ours, theirs) = std::os::unix::net::UnixStream::pair().unwrap();
     theirs
         .set_read_timeout(Some(Duration::from_secs(10)))
         .unwrap();
+    (ours.into_raw_fd(), theirs)
+}
+
+/// Whether the other end of `theirs` was closed: a read ends at once.
+fn closed_by_its_owner(mut theirs: std::os::unix::net::UnixStream) -> bool {
     matches!(theirs.read(&mut [0; 1]), Ok(0))
 }
 
@@ -521,25 +528,25 @@ fn a_descriptor_handed_over_is_closed_when_the_call_fails() {
     let options = ConnectOptions::connected(datagram.into_raw_fd());
     now(|out| unsafe { wn_stream_connect(&options, out) }).error(E_INVALID);
 
-    let (ours, theirs) = std::os::unix::net::UnixStream::pair().unwrap();
+    let (ours, theirs) = handed_over();
     let both = ConnectOptions {
-        connected_socket: ours.into_raw_fd(),
+        connected_socket: ours,
         ..ConnectOptions::tcp(b"127.0.0.1", 1)
     };
     now(|out| unsafe { wn_stream_connect(&both, out) }).error(E_INVALID);
     assert!(closed_by_its_owner(theirs));
 
-    let (ours, theirs) = std::os::unix::net::UnixStream::pair().unwrap();
+    let (ours, theirs) = handed_over();
     let roots = trust(TRUST_ROOTS, &identity(&["localhost"]).0);
-    let nameless = ConnectOptions::connected(ours.into_raw_fd()).tls(b"", roots, b"");
+    let nameless = ConnectOptions::connected(ours).tls(b"", roots, b"");
     now(|out| unsafe { wn_stream_connect(&nameless, out) }).error(E_INVALID);
     assert!(closed_by_its_owner(theirs));
     unsafe { wn_trust_free(roots) };
 
     // The listener's rule is the same: here the descriptor comes beside a host.
-    let (ours, theirs) = std::os::unix::net::UnixStream::pair().unwrap();
+    let (ours, theirs) = handed_over();
     let both = ListenOptions {
-        listening_socket: ours.into_raw_fd(),
+        listening_socket: ours,
         ..ListenOptions::tcp("127.0.0.1", 0)
     };
     now(|out| unsafe { wn_listener_bind(&both, out) }).error(E_INVALID);

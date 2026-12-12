@@ -226,20 +226,19 @@ fn a_write_stalls_until_the_reader_pulls() {
     );
     let chunk = vec![7u8; 256 * 1024];
     let mut written = 0;
+    // A write may wait a moment for the kernel to move bytes along (macOS's loopback does that
+    // later); the one that stalls is the one still waiting once both buffers are full.
     let stalled = loop {
         let writing = write(client, &chunk);
         written += chunk.len();
-        if writing.pending() {
-            break writing;
+        match writing.wait_for(Duration::from_millis(300)) {
+            Some(taken) => drop(taken.ok()),
+            None => break writing,
         }
-        writing.wait().ok();
         assert!(written < (1 << 30), "the socket never pushed back");
     };
     write(client, b"second").wait().error(E_BUSY);
-    assert!(
-        stalled.wait_for(Duration::from_millis(30)).is_none(),
-        "nobody reads: the write waits"
-    );
+    assert!(stalled.unanswered(), "nobody reads: the write waits");
     let mut read_bytes = 0;
     while read_bytes < written {
         let got = read(server, 1 << 20).wait().ok();

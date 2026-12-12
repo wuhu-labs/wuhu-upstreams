@@ -1163,10 +1163,11 @@ fn a_descriptor_handed_to_a_server_is_closed_when_the_bind_fails() {
             }
             config.callbacks.on_request = Some(on_request);
         }
-        now(|out| unsafe { wn_server_bind(&config, out) }).error(E_INVALID);
+        // Set before the other end closes: macOS refuses the option on a socket whose peer left.
         theirs
             .set_read_timeout(Some(Duration::from_secs(10)))
             .unwrap();
+        now(|out| unsafe { wn_server_bind(&config, out) }).error(E_INVALID);
         assert!(matches!(
             std::io::Read::read(&mut theirs, &mut [0; 1]),
             Ok(0)
