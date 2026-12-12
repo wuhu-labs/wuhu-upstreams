@@ -1,0 +1,36 @@
+name: net
+
+on:
+  push:
+    paths: [net/**, .github/workflows/net.yml]
+  pull_request:
+    paths: [net/**, .github/workflows/net.yml]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - kind: apple
+            runs-on: macos-latest
+          - kind: linux
+            runs-on: ubuntu-22.04
+    runs-on: ${{ matrix.runs-on }}
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v5
+      - name: Rust
+        working-directory: net
+        run: rustup show active-toolchain || rustup toolchain install
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            net/target
+          key: net-${{ matrix.kind }}-${{ hashFiles('net/Cargo.lock', 'net/rust-toolchain.toml') }}
+      - run: net/build.sh ${{ matrix.kind }}
