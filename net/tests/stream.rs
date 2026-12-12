@@ -72,11 +72,7 @@ fn a_stream_connects_writes_reads_and_half_closes() {
 
 #[test]
 fn a_refused_connection_is_a_connect_error_with_its_errno() {
-    let port = TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port();
+    let (_refusing, port) = refusing_port();
     let stream = connecting(&ConnectOptions::tcp(b"127.0.0.1", port));
     let refused = opened(stream).error(E_CONNECT);
     assert_eq!(

@@ -438,9 +438,12 @@ wn_status wn_server_set_tls(wn_server *server, const uint8_t *tls, size_t tls_le
 /* Stops accepting and closes the listening socket (unlinking nothing); completes when it is
  * closed. The connections there are go on. */
 wn_status wn_server_stop_accepting(wn_server *server, wn_result *out, void *context, wn_callback callback);
-/* Lets each connection finish the requests it has and then close: HTTP/2 connections are sent
- * GOAWAY, HTTP/1.1 connections close after the response in progress, idle ones now. Upgraded
- * connections and responses still streaming are left alone. */
+/* Lets each connection finish the requests it has and then close by itself: HTTP/2
+ * connections are sent GOAWAY and close when their last stream is done, HTTP/1.1 connections
+ * close after the response in progress, idle ones now. A response is finished only when it
+ * was written whole, whether or not its wn_request was already freed; then
+ * WN_SERVER_CONNECTION_CLOSED follows. Upgraded connections and responses still streaming
+ * are left alone. */
 void wn_server_drain(wn_server *server);
 /* Closes every connection now, upgraded ones included; TLS connections send close_notify without
  * waiting for the peer's. */

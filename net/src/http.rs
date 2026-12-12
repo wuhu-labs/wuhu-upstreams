@@ -21,11 +21,11 @@ use crate::{
 
 /// The header list in `strings`: name, value, name, value.
 pub fn header_map(strings: &[&[u8]]) -> Result<HeaderMap, Failure> {
-    if strings.len() % 2 != 0 {
+    if !strings.len().is_multiple_of(2) {
         return Err(Failure::invalid("a header list has a name without a value"));
     }
     let mut headers = HeaderMap::with_capacity(strings.len() / 2);
-    for pair in strings.chunks_exact(2) {
+    for pair in strings.as_chunks::<2>().0 {
         let name = HeaderName::from_bytes(pair[0]).map_err(|_| {
             Failure::invalid(format!(
                 "{:?} is not a header name",

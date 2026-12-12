@@ -99,6 +99,109 @@ fn a_name_one_label_under_a_parent_name_gets_the_parents_identity() {
     server.free();
 }
 
+fn megabytes(count: usize) -> Vec<u8> {
+    (0..count << 20).map(|n| (n % 251) as u8).collect()
+}
+
+#[test]
+fn a_drained_http2_connection_closes_by_itself_once_its_last_response_was_written_whole() {
+    let (server, roots) = secure();
+    let client = ClientConfig::new(roots).client();
+    let target = secure_url(&server, "/");
+    let body = megabytes(8);
+    for streamed in [false, true] {
+        let exchange = Ask::get(&target).send(client);
+        let request = server.request();
+        if streamed {
+            request.respond_stream(200, &[], -1).ok();
+            request.write(&body).wait().ok();
+            request.finish();
+        } else {
+            request.respond(200, &[], &body).ok();
+        }
+        request.free();
+        unsafe { wn_server_drain(server.server) };
+        assert_eq!(exchange.answered().version, 20);
+        assert!(exchange.body() == body, "streamed {streamed}");
+        exchange.free();
+        let (closed, _) = server.event(CONNECTION_CLOSED);
+        assert_eq!(closed, request.connection);
+    }
+
+    // Beside a stream that goes on: the connection stays until that one is done.
+    let streaming = Ask::get(&target).send(client);
+    let kept = server.request();
+    kept.respond_stream(200, &[], -1).ok();
+    kept.write(b"one").wait().ok();
+    assert_eq!(streaming.answered().version, 20);
+    assert_eq!(streaming.read().wait().ok().bytes, b"one");
+    let exchange = Ask::get(&target).send(client);
+    let request = server.request();
+    assert_eq!(request.connection, kept.connection);
+    request.respond(200, &[], &body).ok();
+    request.free();
+    unsafe { wn_server_drain(server.server) };
+    assert_eq!(exchange.answered().status, 200);
+    assert!(exchange.body() == body);
+    exchange.free();
+    kept.write(b"two").wait().ok();
+    assert_eq!(streaming.read().wait().ok().bytes, b"two");
+    assert_eq!(server.connections(), 1);
+    assert_eq!(server.events_of(kept.connection), [ACCEPTED]);
+    kept.finish();
+    kept.free();
+    streaming.read().wait().status(END);
+    streaming.free();
+    let (closed, _) = server.event(CONNECTION_CLOSED);
+    assert_eq!(closed, kept.connection);
+
+    // The peer stops reading: the connection stays until it is closed.
+    let large = megabytes(32);
+    let exchange = Ask::get(&target).send(client);
+    let request = server.request();
+    request.respond(200, &[], &large).ok();
+    request.free();
+    assert_eq!(exchange.answered().status, 200);
+    exchange.read().wait().ok();
+    unsafe { wn_server_drain(server.server) };
+    assert!(
+        !eventually(std::time::Duration::from_millis(300), || {
+            server.connections() == 0
+        }),
+        "the response is not written whole: the connection stays"
+    );
+    assert_eq!(server.events_of(request.connection), [ACCEPTED]);
+    unsafe { wn_server_close_connections(server.server) };
+    let (closed, _) = server.event(CONNECTION_CLOSED);
+    assert_eq!(closed, request.connection);
+    let mut read = 0;
+    loop {
+        let got = exchange.read().wait();
+        if got.status != OK {
+            assert_eq!(
+                (got.status, got.code),
+                (ERROR, E_CLOSED),
+                "{}",
+                got.describe()
+            );
+            break;
+        }
+        read += got.bytes.len();
+    }
+    assert!(read < large.len(), "the response was cut");
+    exchange.free();
+    let events = server.events();
+    assert!(
+        events.iter().all(|event| event.0 != CONNECTION_ERROR),
+        "{events:?}"
+    );
+    unsafe {
+        wn_client_free(client);
+        wn_trust_free(roots);
+    }
+    server.free();
+}
+
 #[test]
 fn drain_lets_an_http2_connection_finish_its_requests_and_then_closes_it() {
     let (server, roots) = secure();
@@ -157,14 +260,13 @@ fn an_end_the_caller_asked_for_raises_no_connection_error() {
                 true => request.fail(),
                 false => request.abort(),
             }
+            // Freed unanswered, a request is aborted: a failure of a body never begun is none.
             request.free();
-            if answered || !fail {
-                let ended = match answered {
-                    true => exchange.read(),
-                    false => exchange.head(),
-                };
-                ended.wait().error(E_CLOSED);
-            }
+            let ended = match answered {
+                true => exchange.read(),
+                false => exchange.head(),
+            };
+            ended.wait().error(E_CLOSED);
             exchange.free();
         }
     }

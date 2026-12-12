@@ -280,8 +280,8 @@ fn an_opening_fails_when_nobody_listens_answers_in_time_or_answers_a_websocket()
     ours.opened().wait().error(E_PROTOCOL);
     ours.free();
 
-    drop((stream, _silent, listener));
-    let ours = Dialing::new(&url, &[]).connect();
+    let (_refusing, port) = refusing_port();
+    let ours = Dialing::new(&format!("ws://127.0.0.1:{port}/"), &[]).connect();
     ours.opened().wait().error(E_CONNECT);
     ours.free();
 }

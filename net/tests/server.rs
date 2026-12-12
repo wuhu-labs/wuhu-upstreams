@@ -4,7 +4,7 @@ mod common;
 
 use std::{
     ffi::c_void,
-    io::Write,
+    io::{Read, Write},
     net::Shutdown,
     os::fd::IntoRawFd,
     sync::{
@@ -554,6 +554,90 @@ fn an_abort_closes_the_connection_without_completing_the_response() {
     server.free();
 }
 
+fn megabytes(count: usize) -> Vec<u8> {
+    (0..count << 20).map(|n| (n % 251) as u8).collect()
+}
+
+fn no_connection_failed(server: &TestServer) {
+    let events = server.events();
+    assert!(
+        events.iter().all(|event| event.0 != CONNECTION_ERROR),
+        "{events:?}"
+    );
+}
+
+#[test]
+fn a_drained_connection_closes_by_itself_once_its_response_was_written_whole() {
+    let server = serve(ServerConfig::local());
+    let body = megabytes(8);
+    for (warmed, streamed) in [(false, false), (false, true), (true, false), (true, true)] {
+        let mut wire = Wire::connect(server.port);
+        if warmed {
+            // A connection kept alive, which served requests before.
+            for _ in 0..2 {
+                wire.send("GET /warm HTTP/1.1\r\nHost: x\r\n\r\n");
+                let warm = server.request();
+                warm.respond(200, &[], b"warm").ok();
+                warm.free();
+                assert_eq!(wire.response().unwrap().body, b"warm");
+            }
+        }
+        wire.send("GET /large HTTP/1.1\r\nHost: x\r\n\r\n");
+        let request = server.request();
+        if streamed {
+            request.respond_stream(200, &[], -1).ok();
+            request.write(&body).wait().ok();
+            request.finish();
+        } else {
+            request.respond(200, &[], &body).ok();
+        }
+        // Nothing of the response is written yet for all the caller knows.
+        request.free();
+        unsafe { wn_server_drain(server.server) };
+        let response = wire.response().expect("the response, whole");
+        assert!(
+            response.body == body,
+            "warmed {warmed}, streamed {streamed}"
+        );
+        assert!(wire.ended(), "then the connection closes by itself");
+        drop(wire);
+        let (closed, _) = server.event(CONNECTION_CLOSED);
+        assert_eq!(closed, request.connection);
+    }
+    no_connection_failed(&server);
+    assert_eq!(server.connections(), 0);
+    server.free();
+}
+
+#[test]
+fn a_drained_connection_whose_peer_stopped_reading_stays_open_until_it_is_closed() {
+    let server = serve(ServerConfig::local());
+    // More than a loopback connection holds unread.
+    let body = megabytes(32);
+    let mut wire = Wire::connect(server.port);
+    wire.send("GET /large HTTP/1.1\r\nHost: x\r\n\r\n");
+    let request = server.request();
+    request.respond(200, &[], &body).ok();
+    request.free();
+    assert_eq!(wire.head().unwrap().status(), 200);
+    let mut some = vec![0u8; 1 << 20];
+    wire.stream.read_exact(&mut some).unwrap();
+    unsafe { wn_server_drain(server.server) };
+    assert!(
+        !eventually(Duration::from_millis(300), || server.connections() == 0),
+        "the response is not written whole: the connection stays"
+    );
+    assert_eq!(server.events_of(request.connection), [ACCEPTED]);
+    unsafe { wn_server_close_connections(server.server) };
+    let (closed, _) = server.event(CONNECTION_CLOSED);
+    assert_eq!(closed, request.connection);
+    let mut rest = Vec::new();
+    let _ = wire.stream.read_to_end(&mut rest);
+    assert!(rest.len() < body.len() - some.len(), "the response was cut");
+    no_connection_failed(&server);
+    server.free();
+}
+
 #[test]
 fn drain_closes_idle_connections_now_and_busy_ones_after_their_response() {
     let server = serve(ServerConfig::local());
@@ -640,6 +724,9 @@ fn closed_completes_once_the_listener_and_every_connection_are_gone() {
     );
     request.respond(200, &["connection", "close"], b"bye").ok();
     assert_eq!(wire.response().unwrap().body, b"bye");
+    assert!(wire.ended());
+    // The peer closes its end too, which the server waits for a while.
+    drop(wire);
     closed.wait().ok();
     assert_eq!(server.connections(), 0);
     start(|out, cx, cb| unsafe { wn_server_closed(server.server, out, cx, cb) })
@@ -824,7 +911,7 @@ fn a_request_may_be_answered_and_freed_before_on_request_returns() {
         .ok();
         unsafe { wn_request_free(request) };
         // Nothing may come back for this context: the request is gone.
-        1 as *mut c_void
+        std::ptr::dangling_mut::<c_void>()
     }
     unsafe extern "C" fn count_cancelled(_: *mut c_void) {
         CANCELLED_CALLS.fetch_add(1, Ordering::SeqCst);
@@ -902,6 +989,7 @@ fn a_failed_response_body_reaches_the_peer_as_far_as_it_was_written() {
     assert_eq!(head.header("transfer-encoding"), Some("chunked"));
     assert_eq!(wire.chunk().unwrap(), b"hello");
     assert!(wire.ended(), "closed without the terminating chunk");
+    drop(wire);
     request.free();
     assert!(eventually(Duration::from_secs(10), || server.connections() == 0));
     assert_eq!(server.cancellations(request.number), 0);
@@ -936,6 +1024,8 @@ fn a_failed_response_body_reaches_the_peer_as_far_as_it_was_written() {
     }
     assert_eq!(read, given);
     assert!(wire.ended());
+    drop(wire);
+    assert!(eventually(Duration::from_secs(10), || server.connections() == 0));
 
     // A body that failed before any chunk: the head, then the end.
     let mut wire = Wire::connect(server.port);
@@ -946,6 +1036,7 @@ fn a_failed_response_body_reaches_the_peer_as_far_as_it_was_written() {
     request.free();
     assert_eq!(wire.head().unwrap().header("content-length"), Some("5"));
     assert!(wire.ended());
+    drop(wire);
 
     assert!(eventually(Duration::from_secs(10), || server.connections() == 0));
     let kinds: Vec<u32> = server.events().iter().map(|event| event.0).collect();

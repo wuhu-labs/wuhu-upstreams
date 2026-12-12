@@ -33,7 +33,12 @@ use hyper_util::{
     rt::{TokioExecutor, TokioIo, TokioTimer},
 };
 use rustls::ClientConfig;
-use tokio::{io::AsyncWrite, sync::oneshot, task::AbortHandle};
+use tokio::{
+    io::AsyncWrite,
+    sync::oneshot,
+    task::AbortHandle,
+    time::{Instant, Sleep, sleep},
+};
 
 use crate::{
     connect::{Dial, Io, Target, dial, timeout},
@@ -93,7 +98,7 @@ fn hex(bytes: &[u8]) -> String {
 }
 
 fn unhex(text: &str) -> Option<Vec<u8>> {
-    if text.len() % 2 != 0 || !text.is_ascii() {
+    if !text.len().is_multiple_of(2) || !text.is_ascii() {
         return None;
     }
     (0..text.len())
@@ -107,6 +112,8 @@ struct Dialing {
     anyone: bool,
     timeout: Option<Duration>,
     pinned: HashMap<String, IpAddr>,
+    /// The HTTP/2 keep-alive interval.
+    keep_alive: Option<Duration>,
 }
 
 impl Dialing {
@@ -158,18 +165,44 @@ impl tower_service::Service<Uri> for Connector {
         let dialing = self.0.clone();
         Box::pin(async move {
             let io = dial(dialing.dial(&uri)?).await?;
-            Ok(Link(TokioIo::new(io)))
+            let nudge = dialing
+                .keep_alive
+                .filter(|_| io.alpn() == b"h2")
+                .map(|interval| (interval, Box::pin(sleep(interval))));
+            Ok(Link {
+                io: TokioIo::new(io),
+                nudge,
+            })
         })
     }
 }
 
 /// One of the pool's connections.
-struct Link(TokioIo<Io>);
+struct Link {
+    io: TokioIo<Io>,
+    /// The keep-alive interval of an HTTP/2 connection and a timer that runs the connection's
+    /// task once more, that long after its last write. hyper arms the keep-alive only when the
+    /// task runs while a stream is open, and the task can run between a request's HEADERS being
+    /// queued and its stream being counted (`ClientTask::poll` sends the request before it
+    /// clones the ping recorder that `Ponger::is_idle` counts); a peer that then says nothing
+    /// never runs the task again, and the request it never answers is never pinged for.
+    nudge: Option<(Duration, Pin<Box<Sleep>>)>,
+}
+
+impl Link {
+    fn wrote(&mut self, cx: &mut Context<'_>, written: &Poll<std::io::Result<usize>>) {
+        if let (Some((interval, timer)), Poll::Ready(Ok(1..))) = (&mut self.nudge, written) {
+            timer.as_mut().reset(Instant::now() + *interval);
+            // Polled for its waker: writes are made by the connection's task.
+            let _ = timer.as_mut().poll(cx);
+        }
+    }
+}
 
 impl Connection for Link {
     fn connected(&self) -> Connected {
         let connected = Connected::new();
-        if self.0.inner().alpn() == b"h2" {
+        if self.io.inner().alpn() == b"h2" {
             connected.negotiated_h2()
         } else {
             connected
@@ -183,7 +216,7 @@ impl hyper::rt::Read for Link {
         cx: &mut Context<'_>,
         buf: hyper::rt::ReadBufCursor<'_>,
     ) -> Poll<std::io::Result<()>> {
-        Pin::new(&mut self.0).poll_read(cx, buf)
+        Pin::new(&mut self.io).poll_read(cx, buf)
     }
 }
 
@@ -193,19 +226,21 @@ impl hyper::rt::Write for Link {
         cx: &mut Context<'_>,
         buf: &[u8],
     ) -> Poll<std::io::Result<usize>> {
-        Pin::new(&mut self.0).poll_write(cx, buf)
+        let written = Pin::new(&mut self.io).poll_write(cx, buf);
+        self.wrote(cx, &written);
+        written
     }
 
     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
-        Pin::new(&mut self.0).poll_flush(cx)
+        Pin::new(&mut self.io).poll_flush(cx)
     }
 
     fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
-        Pin::new(&mut self.0).poll_shutdown(cx)
+        Pin::new(&mut self.io).poll_shutdown(cx)
     }
 
     fn is_write_vectored(&self) -> bool {
-        self.0.is_write_vectored()
+        self.io.is_write_vectored()
     }
 
     fn poll_write_vectored(
@@ -213,7 +248,9 @@ impl hyper::rt::Write for Link {
         cx: &mut Context<'_>,
         bufs: &[std::io::IoSlice<'_>],
     ) -> Poll<std::io::Result<usize>> {
-        Pin::new(&mut self.0).poll_write_vectored(cx, bufs)
+        let written = Pin::new(&mut self.io).poll_write_vectored(cx, bufs);
+        self.wrote(cx, &written);
+        written
     }
 }
 
@@ -221,9 +258,9 @@ impl Drop for Link {
     fn drop(&mut self) {
         // close_notify, when the socket takes it at once: the peer then reads an end, not an
         // unclean close.
-        if self.0.inner().is_tls() {
+        if self.io.inner().is_tls() {
             let mut cx = Context::from_waker(Waker::noop());
-            let _ = Pin::new(self.0.inner_mut()).poll_shutdown(&mut cx);
+            let _ = Pin::new(self.io.inner_mut()).poll_shutdown(&mut cx);
         }
     }
 }
@@ -257,7 +294,7 @@ unsafe fn client(config: *const wn_client_config) -> Result<Client, Failure> {
         return Err(Failure::invalid("pinned: a host without an address"));
     }
     let mut pinned = HashMap::new();
-    for pair in pinned_list.chunks_exact(2) {
+    for pair in pinned_list.as_chunks::<2>().0 {
         let (host, address) = (utf8(pair[0])?, utf8(pair[1])?);
         let address: IpAddr = address
             .parse()
@@ -269,6 +306,7 @@ unsafe fn client(config: *const wn_client_config) -> Result<Client, Failure> {
         anyone,
         timeout: timeout(config.connect_timeout_ms),
         pinned,
+        keep_alive: timeout(config.http2_keepalive_interval_ms),
     }));
     let mut builder = legacy::Client::builder(TokioExecutor::new());
     builder

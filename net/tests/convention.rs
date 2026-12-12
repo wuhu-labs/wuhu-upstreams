@@ -139,12 +139,12 @@ fn a_cancel_racing_the_answer_delivers_exactly_one_and_loses_no_byte() {
         let byte = [round as u8];
         let pending = read(server, 1);
         assert!(pending.pending());
-        let (writing, cancelling) = std::thread::scope(|scope| {
+        let writing = std::thread::scope(|scope| {
             let writing = scope.spawn(|| write(client, &byte));
             let cancelling = scope.spawn(|| unsafe { wn_cancel(server, IN) });
-            (writing.join().unwrap(), cancelling.join().unwrap())
+            cancelling.join().unwrap();
+            writing.join().unwrap()
         });
-        let _ = cancelling;
         writing.wait().ok();
         let answer = pending
             .wait_for(Duration::from_secs(10))
@@ -217,13 +217,12 @@ fn free_cancels_what_is_pending_exactly_once() {
 #[test]
 fn a_write_stalls_until_the_reader_pulls() {
     let (client, server) = pair();
-    assert_eq!(
-        probe(|out, cx, cb| unsafe { wn_stream_write(client, b"x".as_ptr(), 1, out, cx, cb) })
+    assert!(
+        !probe(|out, cx, cb| unsafe { wn_stream_write(client, b"x".as_ptr(), 1, out, cx, cb) })
             .expect("a write is never probed")
             .error(E_INVALID)
             .bytes
-            .is_empty(),
-        false
+            .is_empty()
     );
     let chunk = vec![7u8; 256 * 1024];
     let mut written = 0;

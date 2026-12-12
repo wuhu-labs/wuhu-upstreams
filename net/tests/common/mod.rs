@@ -430,6 +430,17 @@ pub fn strings(mut bytes: &[u8]) -> Vec<String> {
     strings
 }
 
+/// A port of 127.0.0.1 that refuses connections while the socket returned lives: bound and
+/// never listening, so that no other process is given the port in the meantime.
+pub fn refusing_port() -> (socket2::Socket, u16) {
+    use socket2::{Domain, Socket, Type};
+    let socket = Socket::new(Domain::IPV4, Type::STREAM, None).unwrap();
+    let anywhere: std::net::SocketAddr = "127.0.0.1:0".parse().unwrap();
+    socket.bind(&anywhere.into()).unwrap();
+    let port = socket.local_addr().unwrap().as_socket().unwrap().port();
+    (socket, port)
+}
+
 /// A path for a Unix socket that no other test uses.
 pub fn socket_path(name: &str) -> PathBuf {
     static NEXT: AtomicUsize = AtomicUsize::new(0);

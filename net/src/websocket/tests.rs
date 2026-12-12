@@ -286,7 +286,7 @@ fn fragments_come_in_order_or_not_at_all() {
 }
 
 #[test]
-fn text_is_utf8_as_a_whole_message() {
+fn text_is_utf8_across_its_fragments() {
     for role in ROLES {
         for bad in [
             &[0xff][..],
@@ -323,6 +323,18 @@ fn text_is_utf8_as_a_whole_message() {
         );
         let mut stream = from_peer(role, TEXT, b"fine");
         stream.extend(from_peer(role, FIN | CONTINUE, &euro[..2]));
+        assert_eq!(
+            at_every_split(role, &roomy(), &stream),
+            [Seen::Broken(1007)]
+        );
+        // A text that cannot become UTF-8 fails at the fragment that shows it, before its end.
+        let stream = from_peer(role, TEXT, &[b'a', 0xff]);
+        assert_eq!(
+            at_every_split(role, &roomy(), &stream),
+            [Seen::Broken(1007)]
+        );
+        let mut stream = from_peer(role, TEXT, &euro[..1]);
+        stream.extend(from_peer(role, CONTINUE, b"x"));
         assert_eq!(
             at_every_split(role, &roomy(), &stream),
             [Seen::Broken(1007)]

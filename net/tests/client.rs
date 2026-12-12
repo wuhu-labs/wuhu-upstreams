@@ -559,9 +559,7 @@ fn a_wait_for_the_response_is_bounded_by_the_read_timeout() {
 
 #[test]
 fn a_connection_that_cannot_be_made_fails_the_head() {
-    let gone = TcpListener::bind("127.0.0.1:0").unwrap();
-    let port = gone.local_addr().unwrap().port();
-    drop(gone);
+    let (_refusing, port) = refusing_port();
     let client = ClientConfig::new(Handle::NULL).client();
     let exchange = Ask::new("POST", &format!("http://127.0.0.1:{port}/"), &[])
         .stream(-1)

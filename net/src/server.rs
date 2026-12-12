@@ -34,7 +34,7 @@ use rustls::{
     sign::CertifiedKey,
 };
 use tokio::{
-    io::{AsyncRead, AsyncWrite, ReadBuf},
+    io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf},
     sync::{Notify, oneshot},
     task::AbortHandle,
     time::Instant,
@@ -146,7 +146,9 @@ fn identities(list: &[u8]) -> Result<Identities, Failure> {
     }
     let default = certified(strings[0], strings[1])?;
     let parents = strings[2..]
-        .chunks_exact(3)
+        .as_chunks::<3>()
+        .0
+        .iter()
         .map(|triple| {
             let parent = utf8(triple[0])?.trim_end_matches('.').to_ascii_lowercase();
             Ok((parent, certified(triple[1], triple[2])?))
@@ -404,7 +406,16 @@ struct Activity {
     flush_waiters: Mutex<Vec<Waker>>,
     /// The task that runs the connection, which is the one that flushes.
     driver: Mutex<Option<Waker>>,
+    /// When a byte was last written, in milliseconds after `epoch`; `NEVER` before the first.
+    last_write: AtomicU64,
 }
+
+const NEVER: u64 = u64::MAX;
+
+/// For how long a connection that ended by itself is read after it last wrote, and for how
+/// long at most: see `linger`.
+const LINGER_QUIET: Duration = Duration::from_secs(2);
+const LINGER_LONGEST: Duration = Duration::from_secs(30);
 
 impl Activity {
     fn driven(&self, cx: &Context<'_>) {
@@ -452,6 +463,18 @@ impl Activity {
 
     fn now(&self) -> u64 {
         self.epoch.elapsed().as_millis() as u64
+    }
+
+    fn wrote(&self, written: &Poll<io::Result<usize>>) {
+        if let Poll::Ready(Ok(1..)) = written {
+            self.last_write.store(self.now(), Ordering::Relaxed);
+        }
+    }
+
+    /// Whether what was written last may still be on its way to the peer.
+    fn wrote_lately(&self) -> bool {
+        let last = self.last_write.load(Ordering::Relaxed);
+        last != NEVER && self.now().saturating_sub(last) < LINGER_QUIET.as_millis() as u64
     }
 
     fn read(&self) {
@@ -520,11 +543,34 @@ async fn watch(activity: &Activity, limits: &Limits, h2: bool) -> Expired {
     }
 }
 
-/// The connection's stream as hyper reads it: reads are noted for the timeouts, and a TLS
-/// stream dropped without a shutdown still sends close_notify if the socket takes it at once.
+/// Where a connection's stream is left by whoever had it last, hyper or the WebSocket that
+/// took it over: its task closes it from here, with patience when that is called for. A TLS
+/// stream nobody took still sends close_notify, if the socket takes it at once.
+struct Left(Mutex<Option<Io>>);
+
+impl Drop for Left {
+    fn drop(&mut self) {
+        if let Some(io) = &mut *lock(&self.0)
+            && io.is_tls()
+        {
+            let mut cx = Context::from_waker(Waker::noop());
+            let _ = Pin::new(io).poll_shutdown(&mut cx);
+        }
+    }
+}
+
+/// The connection's stream as hyper reads it: reads and writes are noted for the timeouts.
 struct Tracked {
-    io: Io,
+    /// There until the drop, which leaves it in `left`.
+    io: Option<Io>,
     activity: Arc<Activity>,
+    left: Arc<Left>,
+}
+
+impl Tracked {
+    fn io(&mut self) -> Pin<&mut Io> {
+        Pin::new(self.io.as_mut().expect("there until the drop"))
+    }
 }
 
 impl AsyncRead for Tracked {
@@ -535,7 +581,7 @@ impl AsyncRead for Tracked {
     ) -> Poll<io::Result<()>> {
         self.activity.driven(cx);
         let before = buf.filled().len();
-        let read = Pin::new(&mut self.io).poll_read(cx, buf);
+        let read = self.io().poll_read(cx, buf);
         if buf.filled().len() > before {
             self.activity.read();
         }
@@ -549,7 +595,9 @@ impl AsyncWrite for Tracked {
         cx: &mut Context<'_>,
         buf: &[u8],
     ) -> Poll<io::Result<usize>> {
-        Pin::new(&mut self.io).poll_write(cx, buf)
+        let written = self.io().poll_write(cx, buf);
+        self.activity.wrote(&written);
+        written
     }
 
     fn poll_write_vectored(
@@ -557,16 +605,18 @@ impl AsyncWrite for Tracked {
         cx: &mut Context<'_>,
         bufs: &[io::IoSlice<'_>],
     ) -> Poll<io::Result<usize>> {
-        Pin::new(&mut self.io).poll_write_vectored(cx, bufs)
+        let written = self.io().poll_write_vectored(cx, bufs);
+        self.activity.wrote(&written);
+        written
     }
 
     fn is_write_vectored(&self) -> bool {
-        self.io.is_write_vectored()
+        self.io.as_ref().is_some_and(Io::is_write_vectored)
     }
 
     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         self.activity.driven(cx);
-        let flushed = Pin::new(&mut self.io).poll_flush(cx);
+        let flushed = self.io().poll_flush(cx);
         if matches!(flushed, Poll::Ready(Ok(()))) {
             self.activity.flushed();
         }
@@ -574,16 +624,13 @@ impl AsyncWrite for Tracked {
     }
 
     fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.io).poll_shutdown(cx)
+        self.io().poll_shutdown(cx)
     }
 }
 
 impl Drop for Tracked {
     fn drop(&mut self) {
-        if self.io.is_tls() {
-            let mut cx = Context::from_waker(Waker::noop());
-            let _ = Pin::new(&mut self.io).poll_shutdown(&mut cx);
-        }
+        *lock(&self.left.0) = self.io.take();
     }
 }
 
@@ -682,7 +729,9 @@ async fn connection(shared: Arc<Shared>, transport: Transport) {
         flush_awaited: AtomicBool::new(false),
         flush_waiters: Mutex::new(Vec::new()),
         driver: Mutex::new(None),
+        last_write: AtomicU64::new(NEVER),
     });
+    let left = Arc::new(Left(Mutex::new(None)));
     let connection = Arc::new(Connection {
         shared: shared.clone(),
         id,
@@ -690,7 +739,11 @@ async fn connection(shared: Arc<Shared>, transport: Transport) {
         control,
         activity: activity.clone(),
     });
-    let io = TokioIo::new(Tracked { io, activity });
+    let io = TokioIo::new(Tracked {
+        io: Some(io),
+        activity: activity.clone(),
+        left: left.clone(),
+    });
     let service = service_fn({
         let connection = connection.clone();
         move |request| serve(connection.clone(), request)
@@ -729,10 +782,42 @@ async fn connection(shared: Arc<Shared>, transport: Transport) {
         )
         .await
     };
-    if let Err(message) = ended {
+    if let Some(message) = ended.failure {
         shared.error(id, message);
     }
+    let stream = lock(&left.0).take();
+    if let Some(stream) = stream
+        && ended.by_itself
+        && activity.wrote_lately()
+    {
+        linger(stream, &connection.control).await;
+    }
     drop(life);
+}
+
+/// Closes the stream of a connection that ended by itself. A socket closed with bytes unread,
+/// or sent more before all it wrote was acknowledged, resets its connection, and the peer loses
+/// the end of what was written: an HTTP/2 peer goes on sending WINDOW_UPDATEs while it takes a
+/// response in. So the write side is shut and the socket read until the peer closes it too,
+/// says nothing for `LINGER_QUIET`, or the server closes its connections.
+async fn linger(mut stream: Io, control: &Control) {
+    let lingering = async {
+        let _ = stream.shutdown().await;
+        let mut unread = [0u8; 4096];
+        while let Ok(Ok(1..)) = tokio::time::timeout(LINGER_QUIET, stream.read(&mut unread)).await {
+        }
+    };
+    tokio::select! {
+        _ = tokio::time::timeout(LINGER_LONGEST, lingering) => {}
+        _ = control.above(DRAIN) => {}
+    }
+}
+
+/// How a connection ended.
+struct Ended {
+    failure: Option<String>,
+    /// hyper ended it, as opposed to the server's closing it or a timeout's.
+    by_itself: bool,
 }
 
 /// Whether a connection ended because a request was aborted or its response failed by its
@@ -754,7 +839,7 @@ async fn drive<C>(
     graceful: impl Fn(Pin<&mut C>),
     connection: &Connection,
     h2: bool,
-) -> Result<(), String>
+) -> Ended
 where
     C: Future<Output = Result<(), hyper::Error>>,
 {
@@ -766,14 +851,15 @@ where
     loop {
         tokio::select! {
             ended = serving.as_mut() => {
-                return match ended {
-                    Err(error) if !asked_for(&error) => Err(hyper_failure(&error).message),
-                    _ => Ok(()),
+                let failure = match ended {
+                    Err(error) if !asked_for(&error) => Some(hyper_failure(&error).message),
+                    _ => None,
                 };
+                return Ended { failure, by_itself: true };
             }
             level = connection.control.above(seen) => {
                 if level == CLOSE {
-                    return Ok(());
+                    return Ended { failure: None, by_itself: false };
                 }
                 seen = level;
                 closing = true;
@@ -786,7 +872,8 @@ where
                 }
                 Expired::Head => {
                     let limit = limits.read.unwrap_or_default().as_millis();
-                    return Err(format!("no byte of a request head for {limit} ms"));
+                    let failure = Some(format!("no byte of a request head for {limit} ms"));
+                    return Ended { failure, by_itself: false };
                 }
             },
         }

@@ -133,12 +133,11 @@ fn apply_mask(bytes: &mut [u8], mask: [u8; 4]) {
     let wide = u64::from_ne_bytes([
         mask[0], mask[1], mask[2], mask[3], mask[0], mask[1], mask[2], mask[3],
     ]);
-    let mut words = bytes.chunks_exact_mut(8);
-    for word in &mut words {
-        let masked = u64::from_ne_bytes((&*word).try_into().expect("eight bytes")) ^ wide;
-        word.copy_from_slice(&masked.to_ne_bytes());
+    let (words, rest) = bytes.as_chunks_mut::<8>();
+    for word in words {
+        *word = (u64::from_ne_bytes(*word) ^ wide).to_ne_bytes();
     }
-    for (at, byte) in words.into_remainder().iter_mut().enumerate() {
+    for (at, byte) in rest.iter_mut().enumerate() {
         *byte ^= mask[at & 3];
     }
 }
@@ -226,6 +225,27 @@ fn broken<T>(what: &'static str) -> Result<T, Problem> {
 struct Partial {
     text: bool,
     data: BytesMut,
+    /// How much of a text's `data` is known to be UTF-8.
+    valid: usize,
+}
+
+impl Partial {
+    /// Checks what arrived of a text since the last check, so that a text which cannot become
+    /// UTF-8 fails at the fragment that shows it and not at the end of the message.
+    fn check(&mut self, whole: bool) -> Result<(), Problem> {
+        if !self.text {
+            return Ok(());
+        }
+        match std::str::from_utf8(&self.data[self.valid..]) {
+            Ok(_) => self.valid = self.data.len(),
+            // Cut inside a character, which the next fragment may complete.
+            Err(error) if error.error_len().is_none() && !whole => {
+                self.valid += error.valid_up_to()
+            }
+            Err(_) => return Err(Problem::Broken(BAD_DATA, "a text message is not UTF-8")),
+        }
+        Ok(())
+    }
 }
 
 /// The reading half of the protocol: bytes in, events out.
@@ -313,6 +333,7 @@ impl Parser {
         self.partial = (!header.is_final).then(|| Partial {
             text: false,
             data: BytesMut::new(),
+            valid: 0,
         });
         match problem {
             Some(which) if !self.deaf => {
@@ -391,9 +412,11 @@ impl Parser {
                 OpCode::Data(Data::Continue) => {
                     let partial = self.partial.as_mut().expect("admitted");
                     partial.data.extend_from_slice(&payload);
+                    partial.check(header.is_final)?;
                     if header.is_final {
                         let partial = self.partial.take().expect("admitted");
-                        return Self::message(partial.text, partial.data.freeze()).map(Some);
+                        let kind = if partial.text { TEXT } else { BINARY };
+                        return Ok(Some(Event::Message(kind, partial.data.freeze())));
                     }
                 }
                 OpCode::Data(data) => {
@@ -401,10 +424,13 @@ impl Parser {
                     if header.is_final {
                         return Self::message(text, payload.freeze()).map(Some);
                     }
-                    self.partial = Some(Partial {
+                    let mut partial = Partial {
                         text,
                         data: payload,
-                    });
+                        valid: 0,
+                    };
+                    partial.check(false)?;
+                    self.partial = Some(partial);
                 }
             }
         }
@@ -463,6 +489,9 @@ struct Waiter {
     until: Until,
     reply: Reply,
 }
+
+/// What a wait that the transport's end cuts short is answered.
+type Says = fn() -> Outcome;
 
 /// Why the transport closes.
 enum Shut {
@@ -612,7 +641,7 @@ impl Session {
                 "the WebSocket closed before the message was written",
             )
         };
-        let (ended, sends, closes): (Ended, fn() -> Outcome, fn() -> Outcome) = match why {
+        let (ended, sends, closes): (Ended, Says, Says) = match why {
             Shut::Unopened(outcome) => {
                 self.opened = Opened::Failed(outcome);
                 (
@@ -1288,9 +1317,10 @@ unsafe fn upgrade(
         SEC_WEBSOCKET_ACCEPT,
         HeaderValue::from_str(&accept).expect("base64 is a header value"),
     );
+    // Taken before the answer: once that is written the connection's own task lets go of it.
+    let life = request.life.upgrade();
     request.respond(response, None)?;
 
-    let life = request.life.upgrade();
     let shared = Shared::new(Role::Server, config, life.clone());
     if let Some(life) = &life {
         let socket: Weak<Shared> = Arc::downgrade(&shared);
