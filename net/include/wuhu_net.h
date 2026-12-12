@@ -20,8 +20,10 @@
  * calls the callback exactly once, with the result; that call may come before the first one
  * returns. With a NULL callback it never waits: WN_PENDING then means that nothing was at hand and
  * nothing was started, so a caller asks once without a callback and suspends only on WN_PENDING.
- * A handle runs at most one operation of each kind at a time (one read and one write, say); a
- * second one of a kind still pending ends with WN_ERROR and WN_E_BUSY.
+ * Each handle has two slots, WN_IN and WN_OUT, and holds at most one pending operation in each:
+ * what reads or waits (read, receive, accept, head, opened, closed) takes WN_IN, what writes
+ * (write, send, finish, close, stop_accepting) takes WN_OUT. A second operation for an occupied
+ * slot ends with WN_ERROR and WN_E_BUSY. wn_cancel ends the operation pending in one slot.
  *
  * A delivered result (returned or passed to a callback) owns its handle, when it names one, and
  * its buffer, always: the receiver releases the buffer exactly once with wn_buffer_free, an empty
@@ -123,6 +125,17 @@ typedef struct wn_result {
 } wn_result;
 
 typedef void (*wn_callback)(void *context, const wn_result *result);
+
+typedef enum wn_slot {
+  WN_IN = 0,
+  WN_OUT = 1,
+} wn_slot;
+
+/* Ends the operation pending in `slot` of `handle` (any handle of this library that has
+ * operations) with WN_CANCELLED; nothing happens when none is pending or its answer is already on
+ * its way. Unlike an abort the handle stays usable: nothing read is lost, and a cancelled write
+ * may have written a prefix of its bytes. It may race any other call on the handle but its free. */
+void wn_cancel(void *handle, wn_slot slot);
 
 /* ---- Trust ------------------------------------------------------------------------------ */
 
@@ -286,7 +299,9 @@ wn_status wn_websocket_receive(wn_websocket *websocket, wn_result *out, void *co
 
 /* Sends one message of `kind` (text, binary, ping or pong). It completes at once while the
  * unwritten bytes stay within send_buffer_bytes, otherwise when its own bytes were written. Sends
- * are written in the order they were made, and more than one may be pending. */
+ * are written in the order they were made. More than one may be pending, the exception to one
+ * operation per slot: wn_cancel then ends the wait of every pending send, and their messages
+ * stay queued. */
 wn_status wn_websocket_send(wn_websocket *websocket, wn_message_kind kind, const uint8_t *bytes, size_t len, uint32_t flags, wn_result *out, void *context, wn_callback callback);
 
 /* Sends a close frame and completes when the peer's arrived or close_timeout_ms passed; either
