@@ -18,8 +18,8 @@ use tokio::{
 use tokio_rustls::TlsStream;
 
 use crate::{
-    connect::{Dial, Io, Target, dial, timeout},
-    io::{Listen, Listening, Transport, adopt, connected, listen, unix_path},
+    connect::{Dial, Io, Target, dial, timeout, unix_target},
+    io::{Listen, Listening, Transport, adopt, connected, listen},
     op::{
         Handle, Head, Outcome, WN_E_UNCLEAN_CLOSE, WN_IN, WN_OUT, answer, borrow, into_raw, lock,
         release, run, run_with, runtime, wn_callback, wn_result, wn_status,
@@ -360,7 +360,7 @@ unsafe fn connect_options(
     let path = unsafe { slice(options.unix_path, options.unix_path_len) };
     let target = match (host.is_empty(), path.is_empty(), adopted) {
         (false, true, None) => Target::Host(utf8(host)?.to_owned(), options.port),
-        (true, false, None) => Target::Unix(unix_path(path)?.to_owned()),
+        (true, false, None) => unix_target(path)?,
         (true, true, Some(socket)) => Target::Connected(connected(socket)?),
         _ => {
             return Err(Failure::invalid(
@@ -573,9 +573,9 @@ impl Listener {
             Poll::Ready(Ok(transport)) => transport,
             Poll::Ready(Err(error)) => return Poll::Ready(Failure::io(&error).into()),
         };
-        if let (true, Transport::Tcp(stream)) = (self.no_delay, &transport) {
+        if self.no_delay {
             // Best effort: the connection may be gone already, which its first read reports.
-            let _ = stream.set_nodelay(true);
+            transport.send_at_once();
         }
         let (local, remote) = transport.addresses();
         let stream = Stream::open(Io::Plain(transport));
@@ -671,7 +671,10 @@ pub unsafe extern "C" fn wn_listener_free(listener: *const Listener) {
 mod tests {
     use std::future::poll_fn;
 
-    use tokio::{io::AsyncWriteExt, net::UnixStream};
+    use tokio::{
+        io::AsyncWriteExt,
+        net::{TcpListener, TcpStream},
+    };
 
     use super::*;
 
@@ -691,14 +694,20 @@ mod tests {
 
     #[tokio::test]
     async fn room_is_made_once_bytes_wait_and_kept_only_while_reads_are_small() {
-        let (ours, mut theirs) = UnixStream::pair().unwrap();
-        let stream = Stream::open(Io::Plain(Transport::Unix(ours)));
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let ours = TcpStream::connect(listener.local_addr().unwrap());
+        let (ours, theirs) = tokio::join!(ours, listener.accept());
+        let mut theirs = theirs.unwrap().0;
+        let stream = Stream::open(Io::Plain(Transport::Tcp(ours.unwrap())));
         waits(&stream).await;
         assert_eq!(room(&stream), 0, "a read that waits has made none");
 
         theirs.write_all(b"little").await.unwrap();
         assert_eq!(read(&stream, MOST).await, &b"little"[..]);
         waits(&stream).await;
+        // Tokio knows that a short read emptied a Unix socket. On Windows the next read is
+        // what finds out, with room it then gives up.
+        #[cfg(unix)]
         assert!(room(&stream) >= MOST, "kept after a small read");
 
         // Half of what the read offers: it takes its part of the allocation with it.

@@ -5,12 +5,10 @@
 use std::{
     collections::HashMap,
     error::Error,
-    ffi::{OsStr, c_void},
+    ffi::c_void,
     fmt::Write as _,
     future::Future,
     net::{IpAddr, SocketAddr},
-    os::unix::ffi::OsStrExt,
-    path::PathBuf,
     pin::Pin,
     sync::{Arc, Mutex},
     task::{Context, Poll, Waker},
@@ -41,7 +39,7 @@ use tokio::{
 };
 
 use crate::{
-    connect::{Dial, Io, Target, dial, timeout},
+    connect::{Dial, Io, Target, dial, timeout, unix_target},
     http::{Patience, head_list, header_map, hyper_failure},
     op::{
         Handle, Head, Outcome, WN_E_DEADLINE, WN_E_OTHER, WN_E_READ_TIMEOUT, WN_IN, WN_OUT, answer,
@@ -123,7 +121,7 @@ impl Dialing {
         if scheme == UNIX {
             let path = unhex(host).ok_or_else(|| Failure::invalid("not a socket path"))?;
             return Ok(Dial {
-                target: Target::Unix(PathBuf::from(OsStr::from_bytes(&path))),
+                target: unix_target(&path)?,
                 timeout: self.timeout,
                 no_delay: false,
                 tls: None,

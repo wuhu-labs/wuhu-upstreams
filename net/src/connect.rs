@@ -3,7 +3,6 @@
 use std::{
     io,
     net::SocketAddr,
-    path::PathBuf,
     pin::Pin,
     sync::Arc,
     task::{Context, Poll},
@@ -13,12 +12,12 @@ use std::{
 use rustls::{ClientConfig, pki_types::ServerName};
 use tokio::{
     io::{AsyncRead, AsyncWrite, ReadBuf},
-    net::{TcpStream, UnixStream},
+    net::TcpStream,
 };
 use tokio_rustls::{TlsConnector, TlsStream};
 
 use crate::{
-    io::Transport,
+    io::{Transport, unix_path},
     op::{WN_E_CONNECT, WN_E_CONNECT_TIMEOUT, WN_E_RESOLVE},
     text::{Failure, errno},
     tls::handshake_failure,
@@ -118,7 +117,8 @@ pub enum Target {
     /// A name to resolve, or an IP literal.
     Host(String, u16),
     Address(SocketAddr),
-    Unix(PathBuf),
+    #[cfg(unix)]
+    Unix(std::path::PathBuf),
     /// A stream the caller connected itself.
     Connected(Transport),
 }
@@ -129,6 +129,18 @@ pub struct Dial {
     pub timeout: Option<Duration>,
     pub no_delay: bool,
     pub tls: Option<(ServerName<'static>, Arc<ClientConfig>)>,
+}
+
+/// The Unix socket at `path`.
+pub fn unix_target(path: &[u8]) -> Result<Target, Failure> {
+    let path = unix_path(path)?;
+    #[cfg(unix)]
+    return Ok(Target::Unix(path));
+    #[cfg(windows)]
+    {
+        let _ = path;
+        unreachable!("unix_path refuses every path on Windows")
+    }
 }
 
 pub fn timeout(ms: u32) -> Option<Duration> {
@@ -159,9 +171,12 @@ fn refused(error: &io::Error) -> Failure {
 async fn connect(dial: Dial) -> Result<Io, Failure> {
     let transport = match dial.target {
         Target::Connected(transport) => transport,
-        Target::Unix(path) => {
-            Transport::Unix(UnixStream::connect(path).await.map_err(|e| refused(&e))?)
-        }
+        #[cfg(unix)]
+        Target::Unix(path) => Transport::Unix(
+            tokio::net::UnixStream::connect(path)
+                .await
+                .map_err(|e| refused(&e))?,
+        ),
         Target::Address(address) => tcp(&[address], dial.no_delay).await?,
         Target::Host(host, port) => {
             let host = host.as_str();

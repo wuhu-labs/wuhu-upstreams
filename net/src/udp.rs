@@ -65,15 +65,14 @@ impl Udp {
             return Poll::Ready(Outcome::state("the socket is closed"));
         };
         let mut buffer = lock(&self.buffer);
-        let limit = max.min(DATAGRAM);
-        if buffer.capacity() < limit {
-            buffer.reserve(DATAGRAM);
-        }
-        let mut datagram = ReadBuf::uninit(&mut buffer.spare_capacity_mut()[..limit]);
+        // Room for any datagram, whatever the caller takes of it: Windows refuses to receive
+        // one into less than its size, where other systems cut it.
+        buffer.reserve(DATAGRAM);
+        let mut datagram = ReadBuf::uninit(&mut buffer.spare_capacity_mut()[..DATAGRAM]);
         match socket.poll_recv(cx, &mut datagram) {
             Poll::Pending => Poll::Pending,
             Poll::Ready(Ok(())) => {
-                let received = datagram.filled().len();
+                let received = datagram.filled().len().min(max);
                 // SAFETY: `poll_recv` initialised the first `received` bytes of the buffer's
                 // spare capacity, which is where `datagram` points.
                 unsafe { buffer.advance_mut(received) };

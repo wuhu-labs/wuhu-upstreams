@@ -268,6 +268,7 @@ fn a_certificate_is_checked_against_the_trust_and_the_urls_name() {
     server.free();
 }
 
+#[cfg(unix)]
 #[test]
 fn a_request_goes_to_a_unix_socket_with_the_urls_host_and_target() {
     let path = socket_path("client");
@@ -573,7 +574,7 @@ fn a_connection_that_cannot_be_made_fails_the_head() {
         .stream(-1)
         .send(client);
     let refused = exchange.head().wait().error(E_CONNECT);
-    assert_eq!(refused.value, libc::ECONNREFUSED as u64);
+    assert_eq!(refused.value, errno::REFUSED);
     exchange.write(b"x").wait().error(E_CLOSED);
     exchange.free();
     unsafe { wn_client_free(client) };

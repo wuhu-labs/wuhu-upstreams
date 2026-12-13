@@ -1,19 +1,29 @@
 //! Sockets: the two stream transports, listening sockets and addresses as text.
 
+#[cfg(windows)]
+use std::os::windows::io::{AsRawSocket, FromRawSocket};
 use std::{
     ffi::c_int,
     io,
     net::{IpAddr, SocketAddr, ToSocketAddrs},
-    os::fd::{AsFd, AsRawFd, FromRawFd, RawFd},
-    path::Path,
+    path::PathBuf,
     pin::Pin,
     task::{Context, Poll},
 };
+#[cfg(unix)]
+use std::{
+    os::fd::{AsRawFd, FromRawFd},
+    path::Path,
+};
 
-use socket2::{Domain, Protocol, SockAddr, Socket, Type};
+#[cfg(unix)]
+use socket2::SockAddr;
+use socket2::{Domain, Protocol, Socket, Type};
+#[cfg(unix)]
+use tokio::net::{UnixListener, UnixStream};
 use tokio::{
     io::{AsyncRead, AsyncWrite, ReadBuf},
-    net::{TcpListener, TcpStream, UnixListener, UnixStream},
+    net::{TcpListener, TcpStream},
 };
 
 use crate::{
@@ -22,9 +32,16 @@ use crate::{
     text::{Failure, utf8},
 };
 
+/// The system's name for an open socket: a descriptor, or on Windows a SOCKET.
+#[cfg(unix)]
+pub type RawSocket = std::os::fd::RawFd;
+#[cfg(windows)]
+pub type RawSocket = std::os::windows::io::RawSocket;
+
 /// A connected TCP or Unix stream socket.
 pub enum Transport {
     Tcp(TcpStream),
+    #[cfg(unix)]
     Unix(UnixStream),
 }
 
@@ -42,6 +59,7 @@ impl Transport {
                     .map(|a| a.to_string())
                     .unwrap_or_default(),
             ),
+            #[cfg(unix)]
             Transport::Unix(stream) => (
                 stream
                     .local_addr()
@@ -57,9 +75,24 @@ impl Transport {
 }
 
 impl Transport {
-    pub fn descriptor(&self) -> RawFd {
+    /// Turns Nagle's algorithm off, where there is one.
+    pub fn send_at_once(&self) {
         match self {
+            Transport::Tcp(stream) => {
+                let _ = stream.set_nodelay(true);
+            }
+            #[cfg(unix)]
+            Transport::Unix(_) => {}
+        }
+    }
+
+    pub fn socket(&self) -> RawSocket {
+        match self {
+            #[cfg(unix)]
             Transport::Tcp(stream) => stream.as_raw_fd(),
+            #[cfg(windows)]
+            Transport::Tcp(stream) => stream.as_raw_socket(),
+            #[cfg(unix)]
             Transport::Unix(stream) => stream.as_raw_fd(),
         }
     }
@@ -67,13 +100,12 @@ impl Transport {
 
 impl Lingered for Transport {
     fn unacknowledged(&self) -> Option<usize> {
-        unacknowledged(match self {
-            Transport::Tcp(stream) => stream.as_fd(),
-            Transport::Unix(stream) => stream.as_fd(),
-        })
+        // SAFETY: the socket is this transport's own, open while it is borrowed.
+        unsafe { unacknowledged(self.socket()) }
     }
 }
 
+#[cfg(unix)]
 fn unix_text(path: Option<&Path>) -> String {
     format!(
         "unix:{}",
@@ -85,6 +117,7 @@ macro_rules! each {
     ($self:ident, $stream:ident => $body:expr) => {
         match $self.get_mut() {
             Transport::Tcp($stream) => $body,
+            #[cfg(unix)]
             Transport::Unix($stream) => $body,
         }
     };
@@ -96,6 +129,7 @@ impl Transport {
     pub fn poll_read_ready(&self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         match self {
             Transport::Tcp(stream) => stream.poll_read_ready(cx),
+            #[cfg(unix)]
             Transport::Unix(stream) => stream.poll_read_ready(cx),
         }
     }
@@ -144,6 +178,7 @@ impl AsyncWrite for Transport {
 /// A listening TCP or Unix socket.
 pub enum Listening {
     Tcp(TcpListener),
+    #[cfg(unix)]
     Unix(UnixListener),
 }
 
@@ -153,6 +188,7 @@ impl Listening {
             Listening::Tcp(listener) => listener
                 .poll_accept(cx)
                 .map_ok(|(stream, _)| Transport::Tcp(stream)),
+            #[cfg(unix)]
             Listening::Unix(listener) => listener
                 .poll_accept(cx)
                 .map_ok(|(stream, _)| Transport::Unix(stream)),
@@ -165,6 +201,7 @@ impl Listening {
                 .local_addr()
                 .map(|a| a.to_string())
                 .unwrap_or_default(),
+            #[cfg(unix)]
             Listening::Unix(listener) => listener
                 .local_addr()
                 .map(|a| unix_text(a.as_pathname()))
@@ -186,10 +223,14 @@ pub struct Listen<'a> {
 /// wherever the call fails.
 ///
 /// # Safety
-/// A `descriptor` that is not negative is an open descriptor nobody else closes.
+/// A `descriptor` that is not negative is an open socket nobody else closes.
 pub unsafe fn adopt(descriptor: c_int) -> Option<Socket> {
     // SAFETY: the caller's contract, which is the header's.
-    (descriptor >= 0).then(|| unsafe { Socket::from_raw_fd(descriptor) })
+    #[cfg(unix)]
+    return (descriptor >= 0).then(|| unsafe { Socket::from_raw_fd(descriptor) });
+    // SAFETY: as above; a SOCKET's value fits 32 bits, which is how it came in an int.
+    #[cfg(windows)]
+    return (descriptor >= 0).then(|| unsafe { Socket::from_raw_socket(descriptor as _) });
 }
 
 /// The stream a descriptor is that its caller connected.
@@ -200,14 +241,18 @@ pub fn connected(socket: Socket) -> Result<Transport, Failure> {
     }
     let local = socket.local_addr().map_err(|_| unconnected())?;
     socket.set_nonblocking(true).map_err(|e| Failure::io(&e))?;
+    #[cfg(unix)]
     if local.is_unix() {
-        UnixStream::from_std(socket.into()).map(Transport::Unix)
-    } else if local.as_socket().is_some() {
-        TcpStream::from_std(socket.into()).map(Transport::Tcp)
-    } else {
+        return UnixStream::from_std(socket.into())
+            .map(Transport::Unix)
+            .map_err(|e| Failure::io(&e));
+    }
+    if local.as_socket().is_none() {
         return Err(unconnected());
     }
-    .map_err(|e| Failure::io(&e))
+    TcpStream::from_std(socket.into())
+        .map(Transport::Tcp)
+        .map_err(|e| Failure::io(&e))
 }
 
 const BACKLOG: c_int = 1024;
@@ -226,24 +271,18 @@ pub fn listen(spec: Listen<'_>) -> Result<Listening, Failure> {
     }
     if let Some(socket) = spec.adopted {
         socket.set_nonblocking(true).map_err(|e| Failure::io(&e))?;
-        let unix = socket.local_addr().map_err(|e| Failure::io(&e))?.is_unix();
-        return if unix {
-            UnixListener::from_std(socket.into()).map(Listening::Unix)
-        } else {
-            TcpListener::from_std(socket.into()).map(Listening::Tcp)
+        #[cfg(unix)]
+        if socket.local_addr().map_err(|e| Failure::io(&e))?.is_unix() {
+            return UnixListener::from_std(socket.into())
+                .map(Listening::Unix)
+                .map_err(|e| Failure::io(&e));
         }
-        .map_err(|e| Failure::io(&e));
+        return TcpListener::from_std(socket.into())
+            .map(Listening::Tcp)
+            .map_err(|e| Failure::io(&e));
     }
     if !spec.unix_path.is_empty() {
-        let path = unix_path(spec.unix_path)?;
-        let bound = (|| {
-            let socket = Socket::new(Domain::UNIX, Type::STREAM, None)?;
-            socket.set_nonblocking(true)?;
-            socket.bind(&SockAddr::unix(path)?)?;
-            socket.listen(BACKLOG)?;
-            UnixListener::from_std(socket.into())
-        })();
-        return bound.map(Listening::Unix).map_err(|e| Failure::io(&e));
+        return listen_unix(unix_path(spec.unix_path)?);
     }
     let address = match ip(spec.host) {
         Ok(ip) => SocketAddr::new(ip, spec.port),
@@ -266,9 +305,15 @@ pub fn listen(spec: Listen<'_>) -> Result<Listening, Failure> {
             Some(Protocol::TCP),
         )?;
         socket.set_nonblocking(true)?;
+        // Windows' SO_REUSEADDR lets a second socket take a port in use; without it a
+        // listener's port is free again as soon as the listener closes.
+        #[cfg(unix)]
         socket.set_reuse_address(true)?;
         if spec.reuse_port {
+            #[cfg(unix)]
             socket.set_reuse_port(true)?;
+            #[cfg(windows)]
+            return Err(io::ErrorKind::Unsupported.into());
         }
         socket.bind(&address.into())?;
         socket.listen(BACKLOG)?;
@@ -287,10 +332,36 @@ pub fn ip(host: &[u8]) -> Result<IpAddr, Failure> {
         .map_err(|_| Failure::invalid(format!("{host} is not an IP address")))
 }
 
-pub fn unix_path(path: &[u8]) -> Result<&Path, Failure> {
-    use std::os::unix::ffi::OsStrExt;
+/// The path of a Unix socket; on Windows there is none to name.
+pub fn unix_path(path: &[u8]) -> Result<PathBuf, Failure> {
     if path.contains(&0) {
         return Err(Failure::invalid("a Unix socket path holds a NUL"));
     }
-    Ok(Path::new(std::ffi::OsStr::from_bytes(path)))
+    #[cfg(unix)]
+    return Ok(std::os::unix::ffi::OsStrExt::from_bytes(path))
+        .map(|path: &std::ffi::OsStr| PathBuf::from(path));
+    #[cfg(windows)]
+    return Err(Failure::invalid(
+        "Unix sockets are not available on Windows",
+    ));
+}
+
+#[cfg(unix)]
+fn listen_unix(path: PathBuf) -> Result<Listening, Failure> {
+    let bound = (|| {
+        let socket = Socket::new(Domain::UNIX, Type::STREAM, None)?;
+        socket.set_nonblocking(true)?;
+        socket.bind(&SockAddr::unix(path)?)?;
+        socket.listen(BACKLOG)?;
+        UnixListener::from_std(socket.into())
+    })();
+    bound.map(Listening::Unix).map_err(|e| Failure::io(&e))
+}
+
+/// Never reached: `unix_path` refuses every path on Windows.
+#[cfg(windows)]
+fn listen_unix(_: PathBuf) -> Result<Listening, Failure> {
+    Err(Failure::invalid(
+        "Unix sockets are not available on Windows",
+    ))
 }

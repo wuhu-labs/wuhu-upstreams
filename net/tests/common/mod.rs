@@ -447,6 +447,49 @@ pub fn refusing_port() -> (impl Sized, u16) {
     ((socket, elsewhere), port)
 }
 
+/// The system's errors as a result's value names them: errno, or on Windows the Winsock code.
+#[cfg(unix)]
+pub mod errno {
+    pub const REFUSED: u64 = libc::ECONNREFUSED as u64;
+    pub const RESET: u64 = libc::ECONNRESET as u64;
+    pub const IN_USE: u64 = libc::EADDRINUSE as u64;
+}
+
+#[cfg(windows)]
+pub mod errno {
+    pub const REFUSED: u64 = 10061;
+    pub const RESET: u64 = 10054;
+    pub const IN_USE: u64 = 10048;
+}
+
+/// Gives a socket up as the descriptor the ABI takes.
+#[cfg(unix)]
+pub fn descriptor(socket: impl std::os::fd::IntoRawFd) -> c_int {
+    socket.into_raw_fd()
+}
+
+#[cfg(windows)]
+pub fn descriptor(socket: impl std::os::windows::io::IntoRawSocket) -> c_int {
+    socket.into_raw_socket().try_into().unwrap()
+}
+
+/// A pair of connected sockets: the descriptor to hand over, and the other end with a bound
+/// on its reads (set now: macOS refuses the option on a socket whose peer left).
+pub fn handed_over() -> (c_int, std::net::TcpStream) {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let ours = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+    let (theirs, _) = listener.accept().unwrap();
+    theirs
+        .set_read_timeout(Some(Duration::from_secs(10)))
+        .unwrap();
+    (descriptor(ours), theirs)
+}
+
+/// Whether the other end of `theirs` was closed: a read ends at once.
+pub fn closed_by_its_owner(mut theirs: std::net::TcpStream) -> bool {
+    matches!(std::io::Read::read(&mut theirs, &mut [0; 1]), Ok(0))
+}
+
 /// A path for a Unix socket that no other test uses.
 pub fn socket_path(name: &str) -> PathBuf {
     static NEXT: AtomicUsize = AtomicUsize::new(0);

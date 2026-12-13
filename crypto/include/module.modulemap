@@ -1,0 +1,4 @@
+module CWuhuCrypto {
+    header "wuhu_crypto.h"
+    export *
+}
