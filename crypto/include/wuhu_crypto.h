@@ -105,8 +105,8 @@ typedef struct wc_tls_identity_request {
  * hosts: basicConstraints CA (critical), keyUsage digitalSignature and keyCertSign (critical),
  * extendedKeyUsage serverAuth. With one it is a leaf under the issuer's subject: basicConstraints
  * not a CA (critical), keyUsage digitalSignature (critical), extendedKeyUsage serverAuth.
- * On true, `certificate` is that one certificate, PEM, and `key` its private key, PKCS #8 PEM;
- * the caller owns both. On false (a host that is not UTF-8 or not a name a certificate can hold,
+ * On true, `certificate` is that one certificate, PEM, and `key` its private key, PKCS #8 PEM,
+ * both with LF line ends on every system; the caller owns both. On false (a host that is not UTF-8 or not a name a certificate can hold,
  * a validity outside what X.509 can say, an issuer that does not parse) both are left alone. */
 bool wc_tls_identity(const wc_tls_identity_request *request, wc_buffer *certificate, wc_buffer *key);
 

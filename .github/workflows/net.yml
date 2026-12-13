@@ -20,9 +20,16 @@ jobs:
             runs-on: macos-latest
           - kind: linux
             runs-on: ubuntu-22.04
+          - kind: windows
+            runs-on: windows-2025
     runs-on: ${{ matrix.runs-on }}
     timeout-minutes: 60
+    defaults:
+      run:
+        shell: bash
     steps:
+      # Windows' git checks text out with CRLF, which a script and include_str! both read.
+      - run: git config --global core.autocrlf false
       - uses: actions/checkout@v5
       - name: Rust
         working-directory: net

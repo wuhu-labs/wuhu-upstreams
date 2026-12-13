@@ -50,7 +50,7 @@ pub unsafe extern "C" fn wc_buffer_free(buffer: Buffer) {
         return;
     }
     // SAFETY: `owning` made the pointer and length from a boxed slice, which this takes back.
-    drop(unsafe { Box::from_raw(slice::from_raw_parts_mut(buffer.bytes, buffer.len)) });
+    drop(unsafe { Box::from_raw(std::ptr::slice_from_raw_parts_mut(buffer.bytes, buffer.len)) });
 }
 
 #[repr(C)]
@@ -107,9 +107,10 @@ pub fn identity(
             params.signed_by(&key, &issuer).ok()?
         }
     };
+    // rcgen ends PEM lines with CRLF on Windows; the ABI's are LF everywhere.
     Some(Identity {
-        certificate: certificate.pem(),
-        key: key.serialize_pem(),
+        certificate: certificate.pem().replace("\r\n", "\n"),
+        key: key.serialize_pem().replace("\r\n", "\n"),
     })
 }
 

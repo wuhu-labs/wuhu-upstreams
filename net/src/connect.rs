@@ -211,18 +211,43 @@ async fn connect(dial: Dial) -> Result<Io, Failure> {
     Ok(Io::Tls(Box::new(TlsStream::Client(stream))))
 }
 
-/// The first address that connects, tried in order; the last failure when none does.
+/// How long an address is tried alone before the next one starts beside it (RFC 8305's
+/// connection attempt delay). Windows answers a refused loopback connection only after two
+/// seconds, and "localhost" names ::1 first there.
+const ATTEMPT_DELAY: Duration = Duration::from_millis(250);
+
+/// The first address that connects; they start in order, each when the one before it failed
+/// or has been trying for `ATTEMPT_DELAY`. The last failure when none connects.
 async fn tcp(addresses: &[SocketAddr], no_delay: bool) -> Result<Transport, Failure> {
+    let mut attempts = tokio::task::JoinSet::new();
+    let mut rest = addresses.iter().copied();
     let mut last = None;
-    for address in addresses {
-        match TcpStream::connect(address).await {
-            Ok(stream) => {
-                if no_delay {
-                    stream.set_nodelay(true).map_err(|e| Failure::io(&e))?;
-                }
-                return Ok(Transport::Tcp(stream));
+    loop {
+        match rest.next() {
+            Some(address) => drop(attempts.spawn(TcpStream::connect(address))),
+            None if attempts.is_empty() => break,
+            None => {}
+        }
+        let alone = tokio::time::sleep(ATTEMPT_DELAY);
+        tokio::pin!(alone);
+        loop {
+            tokio::select! {
+                Some(attempt) = attempts.join_next() => match attempt.expect("a connect does not panic") {
+                    Ok(stream) => {
+                        if no_delay {
+                            stream.set_nodelay(true).map_err(|e| Failure::io(&e))?;
+                        }
+                        return Ok(Transport::Tcp(stream));
+                    }
+                    Err(error) => {
+                        last = Some(error);
+                        if attempts.is_empty() || rest.len() > 0 {
+                            break;
+                        }
+                    }
+                },
+                () = &mut alone, if rest.len() > 0 => break,
             }
-            Err(error) => last = Some(error),
         }
     }
     Err(refused(&last.expect("at least one address")))

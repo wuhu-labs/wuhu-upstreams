@@ -851,6 +851,8 @@ fn a_port_is_free_for_the_next_server_as_soon_as_accepting_stopped() {
     new.free();
 }
 
+/// Unix only: a Windows listener takes no `reuse_port`.
+#[cfg(unix)]
 #[test]
 fn two_servers_share_a_port_with_reuse_port_for_a_rollover() {
     let old = serve(ServerConfig {
