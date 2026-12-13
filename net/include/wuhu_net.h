@@ -178,7 +178,8 @@ typedef enum wn_trust_kind {
   WN_TRUST_SYSTEM = 0,
   /* Only chains to the given roots. */
   WN_TRUST_ROOTS = 1,
-  /* The platform's verifier with the given roots added. */
+  /* The platform's verifier with the given roots added. WN_E_INVALID on Android, whose verifier
+   * takes none. */
   WN_TRUST_SYSTEM_AND_ROOTS = 2,
   /* Any certificate, unverified: for tests and for peers authenticated another way. */
   WN_TRUST_ANYONE = 3,
