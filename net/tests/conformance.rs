@@ -698,6 +698,8 @@ fn a_frame_or_message_too_large_is_answered_with_1009() {
     }
 }
 
+/// Not on Windows, whose sockets take a write whole whatever its size: nothing stalls there.
+#[cfg(not(windows))]
 #[test]
 fn a_peer_that_pings_without_reading_is_owed_one_pong() {
     for role in ROLES {

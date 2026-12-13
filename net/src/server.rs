@@ -6,7 +6,6 @@ use std::{
     ffi::{c_int, c_void},
     future::Future,
     io,
-    os::fd::RawFd,
     pin::Pin,
     sync::{
         Arc, Condvar, Mutex, Weak,
@@ -45,7 +44,7 @@ use tokio_rustls::{TlsAcceptor, TlsStream};
 use crate::{
     connect::{Io, timeout},
     http::{Patience, head_list, header_map, hyper_failure, version_text},
-    io::{Listen, Listening, Transport, adopt, listen},
+    io::{Listen, Listening, RawSocket, Transport, adopt, listen},
     linger::Linger,
     op::{
         Handle, Head, Outcome, WN_E_BODY_TOO_LARGE, WN_E_CLOSED, WN_E_READ_TIMEOUT, WN_IN, WN_OUT,
@@ -377,7 +376,7 @@ pub struct Life {
     pub control: Arc<Control>,
     /// The connection's socket, open for as long as its stream is held by hyper or by the
     /// WebSocket that took it over.
-    pub socket: RawFd,
+    pub socket: RawSocket,
 }
 
 impl Drop for Life {
@@ -668,13 +667,11 @@ async fn connection(shared: Arc<Shared>, transport: Transport) {
         shared: shared.clone(),
         id,
         control: control.clone(),
-        socket: transport.descriptor(),
+        socket: transport.socket(),
     });
     let (local, remote) = transport.addresses();
     shared.event(WN_SERVER_ACCEPTED, id, &string_list([local, remote]));
-    if let Transport::Tcp(stream) = &transport {
-        let _ = stream.set_nodelay(true);
-    }
+    transport.send_at_once();
     let io = match &shared.tls {
         None => Io::Plain(transport),
         Some(tls) => {

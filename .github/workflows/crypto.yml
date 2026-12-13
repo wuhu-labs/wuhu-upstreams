@@ -1,0 +1,43 @@
+name: crypto
+
+on:
+  push:
+    paths: [crypto/**, .github/workflows/crypto.yml]
+  pull_request:
+    paths: [crypto/**, .github/workflows/crypto.yml]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - kind: apple
+            runs-on: macos-latest
+          - kind: linux
+            runs-on: ubuntu-22.04
+          - kind: windows
+            runs-on: windows-2025
+    runs-on: ${{ matrix.runs-on }}
+    timeout-minutes: 60
+    defaults:
+      run:
+        shell: bash
+    steps:
+      # Windows' git checks text out with CRLF, which a script and include_str! both read.
+      - run: git config --global core.autocrlf false
+      - uses: actions/checkout@v5
+      - name: Rust
+        working-directory: crypto
+        run: rustup show active-toolchain || rustup toolchain install
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            crypto/target
+          key: crypto-${{ matrix.kind }}-${{ hashFiles('crypto/Cargo.lock', 'crypto/rust-toolchain.toml') }}
+      - run: crypto/build.sh ${{ matrix.kind }}

@@ -3,7 +3,6 @@
 use std::{
     io,
     net::SocketAddr,
-    path::PathBuf,
     pin::Pin,
     sync::Arc,
     task::{Context, Poll},
@@ -13,12 +12,12 @@ use std::{
 use rustls::{ClientConfig, pki_types::ServerName};
 use tokio::{
     io::{AsyncRead, AsyncWrite, ReadBuf},
-    net::{TcpStream, UnixStream},
+    net::TcpStream,
 };
 use tokio_rustls::{TlsConnector, TlsStream};
 
 use crate::{
-    io::Transport,
+    io::{Transport, unix_path},
     op::{WN_E_CONNECT, WN_E_CONNECT_TIMEOUT, WN_E_RESOLVE},
     text::{Failure, errno},
     tls::handshake_failure,
@@ -118,7 +117,8 @@ pub enum Target {
     /// A name to resolve, or an IP literal.
     Host(String, u16),
     Address(SocketAddr),
-    Unix(PathBuf),
+    #[cfg(unix)]
+    Unix(std::path::PathBuf),
     /// A stream the caller connected itself.
     Connected(Transport),
 }
@@ -129,6 +129,18 @@ pub struct Dial {
     pub timeout: Option<Duration>,
     pub no_delay: bool,
     pub tls: Option<(ServerName<'static>, Arc<ClientConfig>)>,
+}
+
+/// The Unix socket at `path`.
+pub fn unix_target(path: &[u8]) -> Result<Target, Failure> {
+    let path = unix_path(path)?;
+    #[cfg(unix)]
+    return Ok(Target::Unix(path));
+    #[cfg(windows)]
+    {
+        let _ = path;
+        unreachable!("unix_path refuses every path on Windows")
+    }
 }
 
 pub fn timeout(ms: u32) -> Option<Duration> {
@@ -159,9 +171,12 @@ fn refused(error: &io::Error) -> Failure {
 async fn connect(dial: Dial) -> Result<Io, Failure> {
     let transport = match dial.target {
         Target::Connected(transport) => transport,
-        Target::Unix(path) => {
-            Transport::Unix(UnixStream::connect(path).await.map_err(|e| refused(&e))?)
-        }
+        #[cfg(unix)]
+        Target::Unix(path) => Transport::Unix(
+            tokio::net::UnixStream::connect(path)
+                .await
+                .map_err(|e| refused(&e))?,
+        ),
         Target::Address(address) => tcp(&[address], dial.no_delay).await?,
         Target::Host(host, port) => {
             let host = host.as_str();
@@ -196,18 +211,43 @@ async fn connect(dial: Dial) -> Result<Io, Failure> {
     Ok(Io::Tls(Box::new(TlsStream::Client(stream))))
 }
 
-/// The first address that connects, tried in order; the last failure when none does.
+/// How long an address is tried alone before the next one starts beside it (RFC 8305's
+/// connection attempt delay). Windows answers a refused loopback connection only after two
+/// seconds, and "localhost" names ::1 first there.
+const ATTEMPT_DELAY: Duration = Duration::from_millis(250);
+
+/// The first address that connects; they start in order, each when the one before it failed
+/// or has been trying for `ATTEMPT_DELAY`. The last failure when none connects.
 async fn tcp(addresses: &[SocketAddr], no_delay: bool) -> Result<Transport, Failure> {
+    let mut attempts = tokio::task::JoinSet::new();
+    let mut rest = addresses.iter().copied();
     let mut last = None;
-    for address in addresses {
-        match TcpStream::connect(address).await {
-            Ok(stream) => {
-                if no_delay {
-                    stream.set_nodelay(true).map_err(|e| Failure::io(&e))?;
-                }
-                return Ok(Transport::Tcp(stream));
+    loop {
+        match rest.next() {
+            Some(address) => drop(attempts.spawn(TcpStream::connect(address))),
+            None if attempts.is_empty() => break,
+            None => {}
+        }
+        let alone = tokio::time::sleep(ATTEMPT_DELAY);
+        tokio::pin!(alone);
+        loop {
+            tokio::select! {
+                Some(attempt) = attempts.join_next() => match attempt.expect("a connect does not panic") {
+                    Ok(stream) => {
+                        if no_delay {
+                            stream.set_nodelay(true).map_err(|e| Failure::io(&e))?;
+                        }
+                        return Ok(Transport::Tcp(stream));
+                    }
+                    Err(error) => {
+                        last = Some(error);
+                        if attempts.is_empty() || rest.len() > 0 {
+                            break;
+                        }
+                    }
+                },
+                () = &mut alone, if rest.len() > 0 => break,
             }
-            Err(error) => last = Some(error),
         }
     }
     Err(refused(&last.expect("at least one address")))

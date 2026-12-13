@@ -5,7 +5,6 @@ mod common;
 use std::{
     io::{Read, Write},
     net::{TcpListener, UdpSocket},
-    os::fd::IntoRawFd,
     sync::Arc,
     time::Duration,
 };
@@ -75,12 +74,7 @@ fn a_refused_connection_is_a_connect_error_with_its_errno() {
     let (_refusing, port) = refusing_port();
     let stream = connecting(&ConnectOptions::tcp(b"127.0.0.1", port));
     let refused = opened(stream).error(E_CONNECT);
-    assert_eq!(
-        refused.value,
-        libc::ECONNREFUSED as u64,
-        "{}",
-        refused.describe()
-    );
+    assert_eq!(refused.value, errno::REFUSED, "{}", refused.describe());
     assert_eq!(
         opened(stream).error(E_CONNECT).value,
         refused.value,
@@ -142,10 +136,11 @@ fn a_peer_that_resets_ends_the_read_with_the_system_error() {
         .unwrap();
     drop(accepted);
     let reset = pending.wait().error(E_IO);
-    assert_eq!(reset.value, libc::ECONNRESET as u64, "{}", reset.describe());
+    assert_eq!(reset.value, errno::RESET, "{}", reset.describe());
     unsafe { wn_stream_free(stream) };
 }
 
+#[cfg(unix)]
 #[test]
 fn unix_sockets_listen_connect_and_name_their_path() {
     let path = socket_path("stream");
@@ -154,11 +149,7 @@ fn unix_sockets_listen_connect_and_name_their_path() {
     assert_eq!(address, format!("unix:{}", path.display()));
     let taken =
         now(|out| unsafe { wn_listener_bind(&ListenOptions::unix(path_bytes), out) }).error(E_IO);
-    assert_eq!(
-        taken.value,
-        libc::EADDRINUSE as u64,
-        "the path must not exist"
-    );
+    assert_eq!(taken.value, errno::IN_USE, "the path must not exist");
 
     let accepting = accept(listener);
     let client = connecting(&ConnectOptions::unix(path_bytes));
@@ -177,11 +168,24 @@ fn unix_sockets_listen_connect_and_name_their_path() {
     std::fs::remove_file(path).unwrap();
 }
 
+#[cfg(windows)]
+#[test]
+fn windows_has_no_unix_sockets_and_no_shared_ports() {
+    let path = b"C:\\wn.sock";
+    now(|out| unsafe { wn_stream_connect(&ConnectOptions::unix(path), out) }).error(E_INVALID);
+    now(|out| unsafe { wn_listener_bind(&ListenOptions::unix(path), out) }).error(E_INVALID);
+    let shared = ListenOptions {
+        reuse_port: true,
+        ..ListenOptions::tcp("127.0.0.1", 0)
+    };
+    now(|out| unsafe { wn_listener_bind(&shared, out) }).error(E_IO);
+}
+
 #[test]
 fn a_listener_adopts_a_listening_socket() {
     let socket = TcpListener::bind("127.0.0.1:0").unwrap();
     let port = socket.local_addr().unwrap().port();
-    let (listener, address) = listener(ListenOptions::adopted(socket.into_raw_fd()));
+    let (listener, address) = listener(ListenOptions::adopted(descriptor(socket)));
     assert_eq!(address, format!("127.0.0.1:{port}"));
     let accepting = accept(listener);
     let client = connect(port);
@@ -193,6 +197,7 @@ fn a_listener_adopts_a_listening_socket() {
     }
 }
 
+#[cfg(unix)]
 #[test]
 fn two_listeners_share_a_port_only_with_reuse_port() {
     let shared = ListenOptions {
@@ -208,7 +213,7 @@ fn two_listeners_share_a_port_only_with_reuse_port() {
     let (second, _) = listener(again);
     let alone = now(|out| unsafe { wn_listener_bind(&ListenOptions::tcp("127.0.0.1", port), out) })
         .error(E_IO);
-    assert_eq!(alone.value, libc::EADDRINUSE as u64);
+    assert_eq!(alone.value, errno::IN_USE);
     let nowhere = ListenOptions {
         host_len: 0,
         ..ListenOptions::tcp("", 0)
@@ -482,7 +487,7 @@ fn a_stream_adopts_a_socket_its_caller_connected() {
     let socket = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
     socket.set_ttl(42).unwrap();
     let local = socket.local_addr().unwrap().to_string();
-    let client = connecting(&ConnectOptions::connected(socket.into_raw_fd()));
+    let client = connecting(&ConnectOptions::connected(descriptor(socket)));
     let info = opened(client).ok().strings();
     assert_eq!(info, [local, format!("127.0.0.1:{port}"), String::new()]);
     let server = accept(listener).wait().ok().handle;
@@ -496,21 +501,13 @@ fn a_stream_adopts_a_socket_its_caller_connected() {
         wn_listener_free(listener);
     }
 
-    // A Unix socket.
-    let (ours, theirs) = std::os::unix::net::UnixStream::pair().unwrap();
-    let client = connecting(&ConnectOptions::connected(ours.into_raw_fd()));
-    opened(client).ok();
-    (&theirs).write_all(b"unix").unwrap();
-    assert_eq!(read_exactly(client, 4), b"unix");
-    unsafe { wn_stream_free(client) };
-
     // TLS runs over it, and the connect timeout bounds the handshake.
     let (chain, key) = identity(&["localhost"]);
     let roots = trust(TRUST_ROOTS, &chain);
     let (port, peer) = tls_peer(&chain, &key, 4, b"pong", true);
     let socket = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
     let client =
-        connecting(&ConnectOptions::connected(socket.into_raw_fd()).tls(b"localhost", roots, b""));
+        connecting(&ConnectOptions::connected(descriptor(socket)).tls(b"localhost", roots, b""));
     opened(client).ok();
     write(client, b"ping").wait().ok();
     assert_eq!(read_exactly(client, 4), b"pong");
@@ -518,7 +515,7 @@ fn a_stream_adopts_a_socket_its_caller_connected() {
     peer.join().unwrap();
     let silent = TcpListener::bind("127.0.0.1:0").unwrap();
     let socket = std::net::TcpStream::connect(silent.local_addr().unwrap()).unwrap();
-    let mut options = ConnectOptions::connected(socket.into_raw_fd()).tls(b"localhost", roots, b"");
+    let mut options = ConnectOptions::connected(descriptor(socket)).tls(b"localhost", roots, b"");
     options.connect_timeout_ms = 50;
     let client = connecting(&options);
     opened(client).error(E_CONNECT_TIMEOUT);
@@ -528,13 +525,24 @@ fn a_stream_adopts_a_socket_its_caller_connected() {
     }
 }
 
+#[cfg(unix)]
+#[test]
+fn a_stream_adopts_a_connected_unix_socket() {
+    let (ours, theirs) = std::os::unix::net::UnixStream::pair().unwrap();
+    let client = connecting(&ConnectOptions::connected(descriptor(ours)));
+    opened(client).ok();
+    (&theirs).write_all(b"unix").unwrap();
+    assert_eq!(read_exactly(client, 4), b"unix");
+    unsafe { wn_stream_free(client) };
+}
+
 /// On Linux, where a Unix socket holds this much for a reader that has not come yet (macOS's
 /// holds 8 KiB).
 #[cfg(target_os = "linux")]
 #[test]
 fn a_read_takes_all_that_waits_up_to_what_was_asked() {
     let (ours, mut theirs) = std::os::unix::net::UnixStream::pair().unwrap();
-    let stream = connecting(&ConnectOptions::connected(ours.into_raw_fd()));
+    let stream = connecting(&ConnectOptions::connected(descriptor(ours)));
     opened(stream).ok();
     let sent = vec![7u8; 100 * 1024];
     theirs.write_all(&sent).unwrap();
@@ -550,30 +558,15 @@ fn a_read_takes_all_that_waits_up_to_what_was_asked() {
     unsafe { wn_stream_free(stream) };
 }
 
-/// A pair of connected sockets: the descriptor to hand over, and the other end with a bound
-/// on its reads (set now: macOS refuses the option on a socket whose peer left).
-fn handed_over() -> (std::os::fd::RawFd, std::os::unix::net::UnixStream) {
-    let (ours, theirs) = std::os::unix::net::UnixStream::pair().unwrap();
-    theirs
-        .set_read_timeout(Some(Duration::from_secs(10)))
-        .unwrap();
-    (ours.into_raw_fd(), theirs)
-}
-
-/// Whether the other end of `theirs` was closed: a read ends at once.
-fn closed_by_its_owner(mut theirs: std::os::unix::net::UnixStream) -> bool {
-    matches!(theirs.read(&mut [0; 1]), Ok(0))
-}
-
 #[test]
 fn a_descriptor_handed_over_is_closed_when_the_call_fails() {
     // Not connected, not a stream, or beside another way to say where: refused, and closed.
     let unconnected = socket2::Socket::new(socket2::Domain::IPV4, socket2::Type::STREAM, None);
-    let options = ConnectOptions::connected(unconnected.unwrap().into_raw_fd());
+    let options = ConnectOptions::connected(descriptor(unconnected.unwrap()));
     now(|out| unsafe { wn_stream_connect(&options, out) }).error(E_INVALID);
     let datagram = UdpSocket::bind("127.0.0.1:0").unwrap();
     datagram.connect("127.0.0.1:9").unwrap();
-    let options = ConnectOptions::connected(datagram.into_raw_fd());
+    let options = ConnectOptions::connected(descriptor(datagram));
     now(|out| unsafe { wn_stream_connect(&options, out) }).error(E_INVALID);
 
     let (ours, theirs) = handed_over();

@@ -5,8 +5,9 @@
 # Wuhu links come from github.com/wuhu-labs/loro-upstreams' rust-ffi, which builds this crate at
 # a pinned commit.
 #
-#   net/build.sh apple   the tests on macOS, then arm64 macOS, iOS, visionOS and their simulators
-#   net/build.sh linux   the tests, then native x86_64 Linux (glibc)
+#   net/build.sh apple     the tests on macOS, then arm64 macOS, iOS, visionOS and their simulators
+#   net/build.sh linux     the tests, then native x86_64 Linux (glibc)
+#   net/build.sh windows   the tests, then native x86_64 Windows (MSVC)
 set -eu
 
 here=$(cd "$(dirname "$0")" && pwd)
@@ -34,8 +35,12 @@ linux)
   cargo test --locked --no-fail-fast
   build x86_64-unknown-linux-gnu
   ;;
+windows)
+  cargo test --locked --no-fail-fast
+  build x86_64-pc-windows-msvc
+  ;;
 *)
-  echo "usage: $0 apple|linux" >&2
+  echo "usage: $0 apple|linux|windows" >&2
   exit 2
   ;;
 esac

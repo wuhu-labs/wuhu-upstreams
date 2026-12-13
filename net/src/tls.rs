@@ -138,10 +138,19 @@ fn trust(kind: u32, pem: &[u8]) -> Result<Trust, Failure> {
                 .build()
                 .map_err(|e| Failure::invalid(format!("roots: {e}")))?
         }
+        #[cfg(not(target_os = "android"))]
         WN_TRUST_SYSTEM_AND_ROOTS => Arc::new(
             rustls_platform_verifier::Verifier::new_with_extra_roots(roots(pem)?, provider())
                 .map_err(|e| Failure::invalid(format!("roots: {e}")))?,
         ),
+        // Android's verifier is the system's trust manager, which takes no roots from its caller.
+        #[cfg(target_os = "android")]
+        WN_TRUST_SYSTEM_AND_ROOTS => {
+            roots(pem)?;
+            return Err(Failure::invalid(
+                "roots: Android's verifier takes none beside the system's",
+            ));
+        }
         WN_TRUST_ANYONE => Arc::new(Anyone(provider())),
         other => return Err(Failure::invalid(format!("{other} is not a wn_trust_kind"))),
     };

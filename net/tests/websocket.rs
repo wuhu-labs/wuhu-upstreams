@@ -161,6 +161,7 @@ fn a_secure_websocket_runs_over_tls_and_a_certificate_nobody_trusts_fails_the_op
     server.free();
 }
 
+#[cfg(unix)]
 #[test]
 fn a_websocket_goes_to_a_unix_socket_with_the_urls_host() {
     let path = socket_path("websocket");

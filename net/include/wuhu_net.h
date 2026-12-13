@@ -53,7 +53,15 @@
  * string a little-endian uint32 length and that many bytes (UTF-8, unaligned, no terminator).
  * A header list is a string list of name, value, name, value, in order; a name may repeat.
  *
- * An address is text: "127.0.0.1:8080", "[::1]:8080", or "unix:/run/x.sock". */
+ * An address is text: "127.0.0.1:8080", "[::1]:8080", or "unix:/run/x.sock".
+ *
+ * A connection to a name with several addresses is the first that connects: they are tried in
+ * the resolver's order, each started when the one before it failed or has taken 250 ms.
+ *
+ * On Windows: there are no Unix sockets, so a non-empty `unix_path` is WN_E_INVALID; ports are
+ * not shared, so `reuse_port` fails with WN_E_IO; a descriptor is a SOCKET, whose value fits
+ * an int; where a result's value is an errno, it is the Winsock error instead (10061 for a
+ * refused connection); and the system has no answer to what is unacknowledged. */
 #ifndef WUHU_NET_H
 #define WUHU_NET_H
 
@@ -170,7 +178,8 @@ typedef enum wn_trust_kind {
   WN_TRUST_SYSTEM = 0,
   /* Only chains to the given roots. */
   WN_TRUST_ROOTS = 1,
-  /* The platform's verifier with the given roots added. */
+  /* The platform's verifier with the given roots added. WN_E_INVALID on Android, whose verifier
+   * takes none. */
   WN_TRUST_SYSTEM_AND_ROOTS = 2,
   /* Any certificate, unverified: for tests and for peers authenticated another way. */
   WN_TRUST_ANYONE = 3,

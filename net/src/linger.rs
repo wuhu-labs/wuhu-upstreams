@@ -6,7 +6,6 @@
 //! acknowledging all that was written, or for thirty seconds in all.
 
 use std::{
-    os::fd::{AsRawFd, BorrowedFd},
     pin::Pin,
     task::{Context, Poll},
     time::Duration,
@@ -16,6 +15,8 @@ use tokio::{
     io::{AsyncRead, ReadBuf},
     time::{Instant, Sleep, sleep_until},
 };
+
+use crate::io::RawSocket;
 
 const QUIET: Duration = Duration::from_secs(1);
 const LONGEST: Duration = Duration::from_secs(30);
@@ -29,26 +30,31 @@ pub trait Lingered: AsyncRead + Unpin {
 }
 
 /// What a socket wrote that its peer has not acknowledged (TCP) or, on Linux, not read (a Unix
-/// socket); `None` where the system does not say.
+/// socket); `None` where the system does not say, as on Windows.
+///
+/// # Safety
+/// `socket` is open.
 #[cfg(any(target_os = "linux", target_os = "android"))]
-pub fn unacknowledged(socket: BorrowedFd<'_>) -> Option<usize> {
+pub unsafe fn unacknowledged(socket: RawSocket) -> Option<usize> {
     let mut bytes: libc::c_int = 0;
     // SAFETY: SIOCOUTQ, which is TIOCOUTQ's number, writes one int through its argument, and
-    // that points to a live int; the descriptor is open for as long as it is borrowed.
-    let answered = unsafe { libc::ioctl(socket.as_raw_fd(), libc::TIOCOUTQ, &raw mut bytes) };
+    // that points to a live int; the descriptor is open, by the caller's contract.
+    let answered = unsafe { libc::ioctl(socket, libc::TIOCOUTQ, &raw mut bytes) };
     (answered == 0).then_some(bytes.max(0) as usize)
 }
 
+/// # Safety
+/// `socket` is open.
 #[cfg(target_vendor = "apple")]
-pub fn unacknowledged(socket: BorrowedFd<'_>) -> Option<usize> {
+pub unsafe fn unacknowledged(socket: RawSocket) -> Option<usize> {
     let mut bytes: libc::c_int = 0;
     let mut size = size_of::<libc::c_int>() as libc::socklen_t;
     // SAFETY: SO_NWRITE writes at most `size` bytes, an int's, through a pointer to a live
-    // int, and the size through a pointer to a live socklen_t; the descriptor is open for as
-    // long as it is borrowed.
+    // int, and the size through a pointer to a live socklen_t; the descriptor is open, by the
+    // caller's contract.
     let answered = unsafe {
         libc::getsockopt(
-            socket.as_raw_fd(),
+            socket,
             libc::SOL_SOCKET,
             libc::SO_NWRITE,
             (&raw mut bytes).cast(),
@@ -58,9 +64,10 @@ pub fn unacknowledged(socket: BorrowedFd<'_>) -> Option<usize> {
     (answered == 0).then_some(bytes.max(0) as usize)
 }
 
+/// # Safety
+/// None: nothing is asked of the socket.
 #[cfg(not(any(target_os = "linux", target_os = "android", target_vendor = "apple")))]
-pub fn unacknowledged(socket: BorrowedFd<'_>) -> Option<usize> {
-    let _ = socket.as_raw_fd();
+pub unsafe fn unacknowledged(_: RawSocket) -> Option<usize> {
     None
 }
 

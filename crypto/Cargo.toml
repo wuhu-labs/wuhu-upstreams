@@ -1,0 +1,25 @@
+[package]
+name = "wuhu_crypto"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+# ECDSA over P-256: ring signs only with a key whose public point it is handed, and Wuhu stores bare scalars.
+p256 = { version = "0.14.0", default-features = false, features = ["ecdsa", "sha256"] }
+# X.509: the same crate iroh makes its certificates with.
+rcgen = { version = "0.14.10", features = ["x509-parser"] }
+# HMAC, Ed25519 and the system's random generator.
+ring = "0.17.14"
+# SHA-256's compression function, under a state that is a plain value.
+sha2 = "0.11.2"
+time = "0.3.55"
+
+[dev-dependencies]
+x509-parser = { version = "0.18.1", features = ["verify"] }
+
+[lib]
+crate-type = ["staticlib", "rlib"]
+
+[profile.release]
+panic = "unwind"
+strip = "debuginfo"

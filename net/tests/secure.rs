@@ -184,11 +184,20 @@ fn drained_beside(server: &TestServer, client: Handle, body: &[u8], pace: Pace) 
     assert_eq!(closed, kept.connection);
 }
 
+/// No connection of the server failed. On Windows a reset by the peer is let pass: the client
+/// closes a connection told to go away once its last stream ended, whatever of the server's last
+/// frames it has not read, which Windows answers with a reset the server may still be there to
+/// read (seen about once in 2000 closes); every body was compared whole by then.
 #[track_caller]
 fn no_connection_failed(server: &TestServer) {
     let events = server.events();
+    let peer_reset = |event: &(u32, Vec<String>)| {
+        cfg!(windows) && event.1 == ["connection error: connection reset"]
+    };
     assert!(
-        events.iter().all(|event| event.0 != CONNECTION_ERROR),
+        events
+            .iter()
+            .all(|event| event.0 != CONNECTION_ERROR || peer_reset(event)),
         "{events:?}"
     );
 }

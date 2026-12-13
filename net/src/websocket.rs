@@ -11,8 +11,6 @@ use std::{
     future::{Future, poll_fn},
     hash::{BuildHasher, RandomState},
     io::{self, Cursor},
-    os::fd::{BorrowedFd, RawFd},
-    path::PathBuf,
     pin::Pin,
     sync::{Arc, Mutex, Weak},
     task::{Context, Poll, Waker},
@@ -41,8 +39,9 @@ use tungstenite::{
 };
 
 use crate::{
-    connect::{Dial, Target, dial, timeout},
+    connect::{Dial, Target, dial, timeout, unix_target},
     http::{head_list, header_map, hyper_failure},
+    io::RawSocket,
     linger::{Linger, Lingered, unacknowledged},
     op::{
         Handle, Head, Outcome, Reply, WN_E_CLOSED, WN_E_CONNECT_TIMEOUT, WN_E_MESSAGE_TOO_LARGE,
@@ -476,7 +475,7 @@ enum Link {
 /// A session's stream while its close lingers.
 struct Closing<'a> {
     wire: &'a mut dyn Wire,
-    socket: Option<RawFd>,
+    socket: Option<RawSocket>,
 }
 
 impl AsyncRead for Closing<'_> {
@@ -494,7 +493,7 @@ impl Lingered for Closing<'_> {
         // SAFETY: `socket` is the descriptor of the socket under `wire` (`Session::socket`),
         // which the session holds for as long as this borrow of it lasts: it is open.
         self.socket
-            .and_then(|socket| unacknowledged(unsafe { BorrowedFd::borrow_raw(socket) }))
+            .and_then(|socket| unsafe { unacknowledged(socket) })
     }
 }
 
@@ -557,7 +556,7 @@ struct Session {
     link: Link,
     /// The descriptor of the socket under the link's stream, open for as long as the link
     /// holds that stream; `None` when the stream is not over a socket.
-    socket: Option<RawFd>,
+    socket: Option<RawSocket>,
     opened: Opened,
     /// The handshake's task, while it runs.
     opening: Option<AbortHandle>,
@@ -658,7 +657,7 @@ impl Session {
 
     /// `socket` is the descriptor of the socket under `wire`, which stays open until `wire`
     /// is dropped.
-    fn open(&mut self, wire: Box<dyn Wire>, socket: Option<RawFd>, headers: Bytes) {
+    fn open(&mut self, wire: Box<dyn Wire>, socket: Option<RawSocket>, headers: Bytes) {
         self.opening = None;
         if matches!(self.link, Link::Opening) {
             self.link = Link::Open(wire);
@@ -1215,9 +1214,9 @@ async fn handshake(
     request: Request<Body>,
     key: String,
     refusal_limit: usize,
-) -> Result<(Box<dyn Wire>, RawFd, Bytes), Outcome> {
+) -> Result<(Box<dyn Wire>, RawSocket, Bytes), Outcome> {
     let io = dial(dialling).await?;
-    let socket = io.transport().descriptor();
+    let socket = io.transport().socket();
     let failed = |error: hyper::Error| Outcome::from(hyper_failure(&error));
     let (mut sender, connection) = hyper::client::conn::http1::handshake(TokioIo::new(io))
         .await
@@ -1277,8 +1276,7 @@ unsafe fn connect(request: *const wn_websocket_request) -> Result<Arc<WebSocket>
     } else if secure {
         return Err(Failure::invalid("a WebSocket to a Unix socket is plain ws"));
     } else {
-        use std::os::unix::ffi::OsStrExt;
-        Target::Unix(PathBuf::from(std::ffi::OsStr::from_bytes(unix_path)))
+        unix_target(unix_path)?
     };
     let tls = if secure {
         let (verifier, anyone) = unsafe { verifier(request.trust) }?;

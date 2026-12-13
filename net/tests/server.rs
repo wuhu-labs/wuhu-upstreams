@@ -6,7 +6,6 @@ use std::{
     ffi::c_void,
     io::{Read, Write},
     net::Shutdown,
-    os::fd::IntoRawFd,
     sync::{
         Mutex,
         atomic::{AtomicUsize, Ordering},
@@ -852,6 +851,8 @@ fn a_port_is_free_for_the_next_server_as_soon_as_accepting_stopped() {
     new.free();
 }
 
+/// Unix only: a Windows listener takes no `reuse_port`.
+#[cfg(unix)]
 #[test]
 fn two_servers_share_a_port_with_reuse_port_for_a_rollover() {
     let old = serve(ServerConfig {
@@ -881,12 +882,12 @@ fn two_servers_share_a_port_with_reuse_port_for_a_rollover() {
 }
 
 #[test]
-fn a_server_adopts_a_listening_socket_and_serves_a_unix_socket() {
+fn a_server_adopts_a_listening_socket() {
     let socket = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let port = socket.local_addr().unwrap().port();
     let adopted = serve(ServerConfig {
         host_len: 0,
-        listening_socket: socket.into_raw_fd(),
+        listening_socket: descriptor(socket),
         ..ServerConfig::local()
     });
     assert_eq!(adopted.address, format!("127.0.0.1:{port}"));
@@ -897,7 +898,11 @@ fn a_server_adopts_a_listening_socket_and_serves_a_unix_socket() {
     assert_eq!(wire.response().unwrap().body, b"adopted");
     request.free();
     adopted.free();
+}
 
+#[cfg(unix)]
+#[test]
+fn a_server_serves_a_unix_socket() {
     let path = socket_path("server");
     let path_bytes = path.to_str().unwrap().as_bytes().to_vec().leak();
     let unix = serve(ServerConfig {
@@ -1145,10 +1150,10 @@ fn a_failed_response_body_reaches_the_peer_as_far_as_it_was_written() {
 #[test]
 fn a_descriptor_handed_to_a_server_is_closed_when_the_bind_fails() {
     for with_callbacks in [false, true] {
-        let (ours, mut theirs) = std::os::unix::net::UnixStream::pair().unwrap();
+        let (ours, theirs) = handed_over();
         // Beside a host, and (first) without on_request.
         let mut config = ServerConfig {
-            listening_socket: ours.into_raw_fd(),
+            listening_socket: ours,
             ..ServerConfig::local()
         };
         if with_callbacks {
@@ -1163,14 +1168,7 @@ fn a_descriptor_handed_to_a_server_is_closed_when_the_bind_fails() {
             }
             config.callbacks.on_request = Some(on_request);
         }
-        // Set before the other end closes: macOS refuses the option on a socket whose peer left.
-        theirs
-            .set_read_timeout(Some(Duration::from_secs(10)))
-            .unwrap();
         now(|out| unsafe { wn_server_bind(&config, out) }).error(E_INVALID);
-        assert!(matches!(
-            std::io::Read::read(&mut theirs, &mut [0; 1]),
-            Ok(0)
-        ));
+        assert!(closed_by_its_owner(theirs));
     }
 }
